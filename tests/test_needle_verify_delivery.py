@@ -3,7 +3,7 @@
 Garante 100% de aprovação factual sem o uso de mocks em 3 cenários principais:
 1. Workspace limpo com testes de unidade passando -> APPROVED (passed=True, pytest_success=True)
 2. Workspace com violações de AST sob src/ (ex: import unittest.mock) -> REJECTED (passed=False)
-3. 5ª tentativa de homologação -> Saída de Emergência EMERGENCY_RELEASE (passed=True)
+3. 5ª tentativa de homologação -> Laudo de Inviabilidade EMERGENCY_RELEASE (passed=False, não aprova)
 """
 
 import os

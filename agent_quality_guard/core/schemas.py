@@ -700,8 +700,10 @@ class NeedleVerifyDeliveryResponse(BaseModel):
         default=False,
         description=(
             "true apenas quando alguma evidência real (teste/linter/AST) foi de fato "
-            "executada. Nenhum caminho produz passed=True com este campo false, "
-            "exceto EMERGENCY_RELEASE."
+            "executada. Nenhum caminho produz passed=True com este campo false: o "
+            "circuito terminal emite Laudo de Inviabilidade Técnica "
+            "(status EMERGENCY_RELEASE, passed=False, approved_with_caveat=False) e "
+            "NUNCA aprova."
         ),
     )
     layers_executed: List[str] = Field(

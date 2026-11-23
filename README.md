@@ -249,7 +249,7 @@ card. Runs the full pipeline above.
   - `VERIFIED_FAIL` — deterministic failure in tests, AST guard, native toolchain, or Tree-Sitter meta-rules (`passed: false`).
   - `INCONCLUSIVE` — required test runner or native toolchain binary is missing, timed out, or produced no verifiable execution evidence (`passed: false`, `evidence_executed: false`).
   - `NOT_APPLICABLE` — target layer does not apply to the detected stack.
-  - `EMERGENCY_RELEASE` — fifth attempt reached without a clean pass; released with `approved_with_caveat: true` to prevent infinite agent loops.
+  - `EMERGENCY_RELEASE` — fifth attempt reached without a clean pass; the terminal circuit emits a Technical Infeasibility Report (`passed: false`, `approved_with_caveat: false`) and **never approves** without executed evidence.
 
 ### 4. `needle_verify_delivery` (legacy alias — deprecated)
 

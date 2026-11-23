@@ -19,7 +19,7 @@ import signal
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # Redireciona todos os logs para stderr (stdout exclusivo do protocolo MCP stdio)
 logging.basicConfig(
@@ -933,6 +933,47 @@ def _static_verdict_state(
     return None
 
 
+def _non_js_static_verdict(
+    static_test_failure: Optional[Dict[str, Any]],
+    critical_failures: List[str],
+    blocking_count: int,
+    inconclusive_reasons: List[str],
+) -> Tuple[bool, Optional[str], str, str]:
+    """Escada de veredito das stacks não-JS (Rust/Go/Dart) — TICKET-SGA-12 item 2.
+
+    Simetria com o ramo JS/TS: a mesma precedência de ``_static_verdict_state``
+    (crítico > bloqueio > inconclusivo). Antes desta correção, a bridge nativa
+    indisponível devolvia ``critical_failures=[]`` e o fluxo caía no ``else``
+    de aprovação — fail-open real para Rust/Go/Dart.
+
+    Devolve ``(passed, verdict_state, status_label, message_kind)``. Quando a
+    Camada 0 (modo diagnóstico) não passou, o veredito herdado de
+    ``_inherited_non_approval_verdict`` é preservado e nunca vira aprovação.
+
+    Exemplo:
+        >>> _non_js_static_verdict(None, [], 0, ["bridge indisponível"])
+        (False, 'INCONCLUSIVE', 'REJECTED', 'inconclusive')
+        >>> _non_js_static_verdict(None, [], 0, [])
+        (True, 'VERIFIED_PASS', 'APPROVED', 'approved')
+    """
+    if static_test_failure is not None:
+        verdict_state = _inherited_non_approval_verdict(
+            str(static_test_failure.get("verdict_state"))
+        )
+        if critical_failures or inconclusive_reasons:
+            verdict_state = VerdictState.INCONCLUSIVE.value
+        return False, verdict_state, "REJECTED", "static_diagnostic"
+    static_verdict = _static_verdict_state(
+        list(critical_failures), int(blocking_count), list(inconclusive_reasons),
+    )
+    if static_verdict == VerdictState.INCONCLUSIVE.value:
+        message_kind = "critical_tool" if critical_failures else "inconclusive"
+        return False, VerdictState.INCONCLUSIVE.value, "REJECTED", message_kind
+    if static_verdict == VerdictState.VERIFIED_FAIL.value:
+        return False, VerdictState.VERIFIED_FAIL.value, "REJECTED", "blocking"
+    return True, VerdictState.VERIFIED_PASS.value, "APPROVED", "approved"
+
+
 async def _quality_guard_core(
     task_type: str = "codigo_producao",
     workspace: str = "",
@@ -1313,37 +1354,35 @@ async def _quality_guard_core(
             },
             skip_reasons=non_js_skips,
         )
-        if static_test_failure is not None:
-            passed = False
-            status_label = "REJECTED"
-            verdict_state = _inherited_non_approval_verdict(
-                str(static_test_failure["verdict_state"])
-            )
-            if critical_failures or inconclusive:
-                verdict_state = VerdictState.INCONCLUSIVE.value
+        # TICKET-SGA-12 item 2: escada pura e simétrica — nunca aprova sem
+        # evidência estática (bridge indisponível = INCONCLUSIVE, não APPROVED).
+        static_summary = (static_test_failure or {}).get("summary")
+        passed, verdict_state, status_label, message_kind = _non_js_static_verdict(
+            static_test_failure,
+            critical_failures,
+            len(layer1_blocking),
+            inconclusive,
+        )
+        if message_kind == "static_diagnostic":
             message = (
                 f"🔎 [{stack} STATIC DIAGNOSTIC] Camada 0 não aprovada "
-                f"({static_test_failure['summary']}; verdict_state={verdict_state}). "
+                f"({static_summary}; verdict_state={verdict_state}). "
                 f"Camada 3 nativa: {len(layer1_blocking)} bloqueio(s), "
                 f"{len(layer1_warnings)} alerta(s). NÃO APROVADO."
             )
-        elif critical_failures:
-            passed = False
-            verdict_state = VerdictState.INCONCLUSIVE.value
-            status_label = "REJECTED"
+        elif message_kind == "critical_tool":
             message = (
                 f"🚨 [{stack}] Camada 3 INCONCLUSIVE: ferramenta crítica falhou/timeout "
                 f"({', '.join(critical_failures)})."
             )
-        elif layer1_blocking:
-            passed = False
-            verdict_state = VerdictState.VERIFIED_FAIL.value
-            status_label = "REJECTED"
+        elif message_kind == "blocking":
             message = f"🚨 [{stack}] {len(layer1_blocking)} bloqueio(s) na Camada 3 nativa."
+        elif message_kind == "inconclusive":
+            message = (
+                f"🚨 [{stack}] Camada 3 INCONCLUSIVE: {'; '.join(inconclusive[:3])}. "
+                + _fail_fast_notice(coverage["layers_skipped"])
+            )
         else:
-            passed = True
-            verdict_state = VerdictState.VERIFIED_PASS.value
-            status_label = "APPROVED"
             message = f"✅ [{stack}] {test_res.get('summary', '')} | Camada 3 nativa sem bloqueios."
         _history_set(target_workspace, {"passed": passed, "attempts": current_attempt})
         return AgentQualityGuardResponse(
@@ -1580,7 +1619,11 @@ async def _quality_guard_core(
             suggestion=v.suggestion,
         ))
 
-    if blocking_violations:
+    if blocking_violations and not static_diagnostic:
+        # Modo normal: fail-fast na Camada 1 (comportamento inalterado).
+        # TICKET-SGA-12 item 3: em modo diagnóstico as violações são ACUMULADAS
+        # e o fluxo segue para Screener (Camada 2), bridge nativa (Camada 3) e
+        # Tree-Sitter (Camada 4) — nunca aprovando.
         _history_set(target_workspace, {
             "passed": False,
             "attempts": current_attempt
@@ -1683,6 +1726,10 @@ async def _quality_guard_core(
     native_state = layer1.get("layer_status", "skipped")
     ts_state = str(layer2.get("layer_status") or ("executed" if layer2.get("available") else "not_executed"))
     ast_state = str(ast_report.get("layer_status") or "not_executed")
+    if blocking_violations and static_diagnostic:
+        # TICKET-SGA-12 item 3: a Camada 1 executou e encontrou bloqueio; o
+        # status é ``failed`` (não esconde a evidência coletada).
+        ast_state = "failed"
     screener_state = str(screener_report.get("layer_status") or "not_executed")
     if python_static_failure is not None:
         tests_state = (
@@ -1706,6 +1753,13 @@ async def _quality_guard_core(
         # Os testes EXECUTARAM (com falha): a camada entra como executada com
         # status ``failed`` para não esconder evidência real coletada.
         executed_layers = [LAYER_TESTS] + executed_layers
+    if LAYER_AST_GUARD not in executed_layers and ast_state == "failed":
+        # Camada 1 executou e barrou em modo diagnóstico: cobertura explícita
+        # com status ``failed`` — jamais mascarada como camada pulada.
+        executed_layers = [
+            layer for layer in _ALL_LAYERS
+            if layer in executed_layers or layer == LAYER_AST_GUARD
+        ]
     coverage = _layer_coverage(
         executed_layers,
         statuses=layer_states,
@@ -1725,9 +1779,16 @@ async def _quality_guard_core(
                 layer_reasons = [f"{layer_id} terminou com status={state}"]
             inconclusive_reasons.extend(layer_reasons)
 
-    # Bloqueio determinístico combinado (NeedleASTGuard já barrou acima).
-    combined_blocking = layer1_blocking + layer2_blocking
-    if critical_failures:
+    # Bloqueio determinístico combinado. Em modo diagnóstico a Camada 1
+    # (NeedleASTGuard) NÃO barrou acima: suas violações entram no payload final
+    # para não se perderem (TICKET-SGA-12 item 3). No modo normal
+    # ``blocking_violations`` já retornou no fail-fast, então a lista é vazia.
+    combined_blocking = blocking_violations + layer1_blocking + layer2_blocking
+    # Precedência fail-safe no modo diagnóstico (TICKET-SGA-12 item 3): um
+    # bloqueio determinístico já comprovado vale VERIFIED_FAIL, mesmo com
+    # ferramenta crítica inconclusiva. O modo normal mantém crítico > bloqueio.
+    diagnostic_blocking = bool(static_diagnostic and combined_blocking)
+    if critical_failures and not diagnostic_blocking:
         _history_set(target_workspace, {"passed": False, "attempts": current_attempt})
         return AgentQualityGuardResponse(
             passed=False,

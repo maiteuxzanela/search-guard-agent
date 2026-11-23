@@ -264,8 +264,13 @@ class PytestChunkRunner:
 
             failure_details = []
             if not passed:
-                err_lines = [l for l in output.splitlines() if "FAILED" in l or "ERROR" in l or "FAILURES" in l]
-                failure_details = err_lines[:10] if err_lines else [output[-500:]]
+                # TICKET-SGA-12 item 1: recorte unificado com a bridge nativa —
+                # nome do teste real + asserção + anexo bruto (sem depender de
+                # cabeçalho "FAILURES", que --tb=short pode omitir).
+                from agent_quality_guard.orchestrator.multi_stack_runner import (  # noqa: PLC0415
+                    MultiStackRunner,
+                )
+                failure_details = MultiStackRunner._failure_details_for(output, "pytest")
 
             return {
                 "chunk_id": chunk_id,
