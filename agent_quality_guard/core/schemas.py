@@ -913,6 +913,29 @@ class AgentQualityGuardResponse(NeedleVerifyDeliveryResponse):
             "pipenv | server_fallback."
         ),
     )
+    # --- Cobertura Kotlin (TICKET-SGA-14 Fase B) ---
+    kotlin_sources_count: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Quantidade real de fontes Kotlin executáveis (`.kt`) detectadas no workspace. "
+            "Scripts Gradle (`.kts`) são reconhecidos via manifestos, não contados aqui."
+        ),
+    )
+    kotlin_analyzed: bool = Field(
+        default=False,
+        description=(
+            "True somente quando um analisador Kotlin executou de fato (detekt com relatório "
+            "válido ou Tree-Sitter com gramática Kotlin aplicada a um arquivo `.kt`)."
+        ),
+    )
+    kotlin_runner_status: Dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Telemetria por runner Kotlin: `detekt`, `gradle_lint`, `tree_sitter` com status "
+            "`executed`/`skipped`/`error` e motivo. Ausência declarada, nunca simulada."
+        ),
+    )
 
 
 class AgentQualityGuardRequest(NeedleVerifyDeliveryRequest):

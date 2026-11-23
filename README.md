@@ -270,9 +270,9 @@ Every payload also carries the detection evidence:
 - **Python capability includes real pytest suites:** a repository whose only
   Python evidence is `tests/**/test_*.py` (or `tests/**/*_test.py`,
   `test_*.py`/`*_test.py`) is detected as `PYTHON_GENERIC` instead of `UNKNOWN`.
-- **Gradle/Kotlin is declared only:** `ANDROID_GRADLE` appears in
-  `detected_stacks`, but it is **never** an executable stack in this phase — the
-  Gradle runner is `TICKET-SGA-14` (Phase B).
+- **Gradle/Kotlin — analysis, never an executable test stack:** `ANDROID_GRADLE`
+  is still declared in `detected_stacks` and never becomes the primary/executable
+  test stack. Kotlin coverage runs in the native bridge (see below).
 - **`INCONCLUSIVE` is not a merit rejection.** A verdict driven by structure
   (no mapped runner, empty workspace) or by the environment (a real module
   missing from the `server_fallback` interpreter) means the delivery could not
@@ -286,6 +286,48 @@ Every payload also carries the detection evidence:
   suite is reported as `INCONCLUSIVE` (never a merit rejection), and the
   `detected_projects`/`detection_scanned_dirs` fields tell you which roots were
   found.
+
+#### Kotlin coverage (TICKET-SGA-14, Phase B)
+
+Kotlin sources `.kt` are analyzed by the native bridge whenever the workspace
+has Gradle manifests or Kotlin files, **regardless of the primary stack**
+(a Python or JS/TS repository that also carries `.kt` still gets Kotlin
+coverage):
+
+| Field | Meaning |
+|---|---|
+| `kotlin_sources_count` | Real count of executable `.kt` sources (Gradle `.kts` scripts are recognized as manifests, not counted). |
+| `kotlin_analyzed` | `true` only when an analyzer actually ran: `detekt` produced a valid XML report, **or** Tree-Sitter parsed a `.kt` file (grammar available). |
+| `kotlin_runner_status` | Per-runner telemetry: `detekt`, `gradle_lint`, `tree_sitter` (`executed`/`skipped`/`error` + reason). Absence is declared, never faked. |
+
+- **Runner order — `detekt` first:** `detekt --input <files>
+  --build-upon-default-config --report xml:<tmp>` runs over the `.kt` sources.
+  The XML report is written to a temporary directory, **never** into the target
+  repository. `detekt` exits non-zero when it finds issues, so the exit code
+  alone is not a failure: the bridge validates the XML report. A non-zero code
+  **without** a valid report is a tool error (`status="error"` →
+  `critical_failures` → `INCONCLUSIVE`);
+  `severity=error` findings block (`VERIFIED_FAIL`), while
+  `warning`/`info` stay as structural alerts.
+- **Tree-Sitter second:** when the Kotlin grammar is loadable, Tree-Sitter
+  analyzes `.kt` files (`languages_parsed`). A real parsed `.kt` counts as an
+  executed analyzer. If the grammar is unavailable, `languages_skipped` carries
+  `kotlin` with an explicit reason and Tree-Sitter does **not** claim
+  "0 violations" coverage.
+- **`gradlew lint` is opt-in only:** it writes build artifacts into the target
+  repository, so it never runs by default. It executes **only** with
+  `JEV_KOTLIN_GRADLE_LINT=1` **and** an Android SDK detected
+  (`ANDROID_HOME`/`ANDROID_SDK_ROOT`); otherwise it is reported as `skipped`
+  with the reason. No test executes Gradle for real.
+- **Hard invariant:** Kotlin detected (`kotlin_sources_count > 0`) with
+  `kotlin_analyzed == false` always produces an actionable `inconclusive_reasons`
+  entry (install `detekt`/`detekt-cli` or enable the Kotlin grammar) and the
+  verdict can be at most `INCONCLUSIVE` — **never** `VERIFIED_PASS`. Across all
+  branches (Python, JS/TS, non-JS) this rule is symmetric.
+- **Installing `detekt` is the environment's responsibility, not the gate's.**
+  The gate never installs toolchains over the network during homologation. If
+  `detekt` is absent, the absence is reported honestly instead of silently
+  inflating coverage.
 
 ### 4. `needle_verify_delivery` (legacy alias — deprecated)
 

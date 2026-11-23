@@ -148,6 +148,18 @@ IGNORED_DIRS = {
     ".nuxt",
     "vendor",
     "site-packages",
+    # TICKET-SGA-14: caches de ferramentas Kotlin/Gradle/Android NÃO são
+    # código-fonte. Paridade obrigatória com
+    # ``MultiStackRunner._NATIVE_EXCLUDED_DIRS`` — `.gradle-home` chega a conter
+    # centenas de accessors `.kt` gerados que não podem inflar
+    # ``kotlin_sources_parsed`` nem mascarar ausência de cobertura real.
+    ".gradle-home",
+    ".gradle",
+    ".kotlin",
+    ".android",
+    ".cxx",
+    ".externalNativeBuild",
+    ".idea",
 }
 
 NON_PRODUCTION_DIRS = {
@@ -974,6 +986,8 @@ class TreeSitterGuard:
             "engine": "tree_sitter",
             "languages": [],
             "languages_skipped": [],
+            "languages_parsed": [],
+            "kotlin_sources_parsed": 0,
             "layer_id": "layer4_tree_sitter",
             "layer_status": "not_applicable",
             "layers_executed": [],
@@ -1022,6 +1036,14 @@ class TreeSitterGuard:
         warnings: List[Dict[str, Any]] = []
         languages: Set[str] = set()
         languages_skipped: Set[str] = set()
+        # TICKET-SGA-14: linguagens cujos arquivos foram REALMENTE lidos e
+        # analisados com gramática disponível. Distingue "gramática existe" de
+        # "arquivo foi coberto" (arquivo gigante/ilegível não conta como coberto).
+        languages_parsed: Set[str] = set()
+        # TICKET-SGA-14: fontes Kotlin executáveis (`.kt`) efetivamente analisadas.
+        # Distinto de `.kts` (scripts Gradle), que também mapeiam para a gramática
+        # kotlin mas NÃO representam cobertura de código-fonte da aplicação.
+        kotlin_sources_parsed = 0
         parsed_files = 0
         fallback_files = 0
 
@@ -1050,6 +1072,10 @@ class TreeSitterGuard:
                 continue
 
             report["files_scanned"] += 1
+            if parser is not None and language:
+                languages_parsed.add(language)
+                if path.suffix.lower() == ".kt":
+                    kotlin_sources_parsed += 1
             for violation in cls.scan_content(content, rel_path, language=language):
                 payload = violation.to_dict()
                 if violation.severity == "blocking":
@@ -1061,6 +1087,8 @@ class TreeSitterGuard:
         report["warnings"] = warnings
         report["languages"] = sorted(languages)
         report["languages_skipped"] = sorted(languages_skipped)
+        report["languages_parsed"] = sorted(languages_parsed)
+        report["kotlin_sources_parsed"] = kotlin_sources_parsed
 
         if parsed_files and fallback_files:
             engine = "tree_sitter_partial"

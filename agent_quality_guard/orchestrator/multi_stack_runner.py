@@ -32,7 +32,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass
+import xml.etree.ElementTree as ET
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -158,14 +159,22 @@ _NODE_WORKSPACE_GLOBS: Tuple[str, ...] = (
     "libs/*/package.json", "services/*/package.json",
 )
 
-# TICKET-SGA-13: capability Gradle/Kotlin é apenas DETECTADA e DECLARADA nesta
-# fase. O runner real de Gradle é o TICKET-SGA-14 (Fase B) e NÃO pode ser
-# executado aqui: nunca entra em ``_EXECUTABLE_STACKS``.
+# TICKET-SGA-13: capability Gradle/Kotlin é apenas DETECTADA e DECLARADA como
+# stack. TICKET-SGA-14 (Fase B): a análise Kotlin real roda pela bridge nativa
+# (detekt como runner principal + Tree-Sitter quando a gramática existir), SEM
+# transformar ``ANDROID_GRADLE`` em stack executável de suíte de testes.
 _GRADLE_MANIFESTS: Tuple[str, ...] = (
     "build.gradle", "build.gradle.kts", "settings.gradle",
     "settings.gradle.kts", "gradlew",
 )
 GRADLE_RUNNER_TICKET = "TICKET-SGA-14"
+
+# Fontes Kotlin reconhecidas pela bridge (TICKET-SGA-14). ``.kts`` são scripts
+# Gradle (reconhecidos também via ``_GRADLE_MANIFESTS``); a contagem de fontes
+# ``kotlin_sources_count`` considera apenas ``.kt`` executáveis.
+_KOTLIN_SOURCE_EXTENSIONS: Tuple[str, ...] = (".kt", ".kts")
+_KOTLIN_EXECUTABLE_EXTENSION = ".kt"
+_KOTLIN_GRADLE_LINT_ENV = "JEV_KOTLIN_GRADLE_LINT"
 
 # Suíte pytest real também é evidência de capability Python (TICKET-SGA-13).
 # Sem isso, um repositório cuja única evidência Python vive em
@@ -322,6 +331,10 @@ class MultiStackViolation:
     code_snippet: str
     message: str
     suggestion: Optional[str] = None
+    # TICKET-SGA-14: coluna nativa (detekt/Android lint). Fica fora do repr para
+    # preservar os doctests históricos; participa de ``asdict`` e é ignorada
+    # pelos modelos Pydantic que não a declaram.
+    column_number: int = field(default=0, repr=False, compare=False)
 
 
 @dataclass
@@ -392,6 +405,19 @@ class MultiStackRunner:
             False
         """
         return any((workspace_path / name).exists() for name in _GRADLE_MANIFESTS)
+
+    @classmethod
+    def _has_kotlin_capability(cls, workspace_path: Path) -> bool:
+        """Detecta capability Kotlin por fontes ``.kt``/``.kts`` ou manifesto Gradle.
+
+        TICKET-SGA-14: usado pela bridge para decidir se o runner Kotlin (detekt)
+        deve ser resolvido, INDEPENDENTEMENTE da stack primária do workspace.
+
+        Exemplo:
+            >>> isinstance(MultiStackRunner._has_kotlin_capability(Path(".")), bool)
+            True
+        """
+        return bool(cls._kotlin_source_files(workspace_path)) or cls._has_gradle_capability(workspace_path)
 
     @staticmethod
     def _read_package_json(workspace_path: Path) -> Dict[str, Any]:
@@ -566,6 +592,12 @@ class MultiStackRunner:
             "detected_projects": sorted(set(detected_projects)),
             "probed_manifests": list(_CANONICAL_MANIFESTS),
             "scanned_dirs": scanned_dirs,
+            # TICKET-SGA-14: contagem real de fontes Kotlin `.kt` executáveis
+            # (scripts `.kts` são reconhecidos como manifestos Gradle).
+            "kotlin_sources_count": len(
+                [f for f in cls._kotlin_source_files(workspace_path)
+                 if f.suffix.lower() == _KOTLIN_EXECUTABLE_EXTENSION]
+            ),
         }
 
     @staticmethod
@@ -1659,6 +1691,11 @@ class MultiStackRunner:
         ".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
         ".ruff_cache", ".pytest_cache", "build", "dist", "coverage", ".tox",
         "site-packages", "target", ".dart_tool", ".next", ".expo",
+        # TICKET-SGA-14: caches de ferramentas Kotlin/Gradle/Android NÃO são
+        # código-fonte do projeto (`.gradle-home` chega a conter centenas de
+        # accessors `.kt` gerados).
+        ".gradle-home", ".gradle", ".kotlin", ".android", ".cxx",
+        ".externalNativeBuild", ".idea",
     })
     _ESLINT_CONFIG_GLOBS: Tuple[str, ...] = (
         ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json",
@@ -1740,9 +1777,15 @@ class MultiStackRunner:
             if stack in cls._PYTHON_STACKS:
                 cls._bridge_python_toolchain(workspace_path, files, env, deadline, runs, blocking, warnings)
             cls._bridge_other_toolchains(workspace_path, files, env, deadline, runs, blocking, warnings)
+            # TICKET-SGA-14 (Fase B): análise Kotlin SEMPRE que houver fontes
+            # ``.kt``/``.kts`` ou manifesto Gradle, independentemente da stack.
+            kotlin_info = cls._bridge_kotlin_toolchain(
+                workspace_path, env, deadline, runs, blocking, warnings,
+            )
         except Exception as bridge_err:  # defensivo: um linter nunca derruba o quality gate
             logger.debug("Camada 3 abortada por erro interno em %s: %s", workspace_path, bridge_err)
             runs.append(NativeToolRun(tool="native_bridge", status="error", detail=str(bridge_err)[:200]))
+            kotlin_info = {"kotlin_sources_count": 0, "kotlin_analyzed": False, "kotlin_runner_status": {}}
 
         tools = [cls._native_tool_entry(run) for run in runs]
         executed = [tool["tool"] for tool in tools if tool["status"] == "executed"]
@@ -1767,6 +1810,9 @@ class MultiStackRunner:
                 f"{tool['tool']}: {tool['status']} ({tool.get('detail') or 'sem detalhe'})"
                 for tool in tools if tool["status"] in ("timeout", "error")
             ],
+            "kotlin_sources_count": int(kotlin_info.get("kotlin_sources_count", 0) or 0),
+            "kotlin_analyzed": bool(kotlin_info.get("kotlin_analyzed", False)),
+            "kotlin_runner_status": dict(kotlin_info.get("kotlin_runner_status") or {}),
         }
 
     @staticmethod
@@ -1861,6 +1907,21 @@ class MultiStackRunner:
             logger.debug("package.json ilegível para detectar eslintConfig em %s: %s", workspace_path, parse_err)
             return False
         return isinstance(data, dict) and isinstance(data.get("eslintConfig"), dict)
+
+    @classmethod
+    def _kotlin_source_files(cls, workspace_path: Path) -> List[Path]:
+        """Coleta fontes Kotlin (``.kt``/``.kts``) reais, sem duplicatas.
+
+        Lista PRÓPRIA da bridge Kotlin (TICKET-SGA-14): não herda ``files`` da
+        stack primária, portanto um workspace Python/JS com ``.kt`` continua
+        coberto. ``.kts`` (scripts Gradle) também entra na coleta; a contagem
+        exposta como ``kotlin_sources_count`` considera apenas ``.kt``.
+
+        Exemplo:
+            >>> isinstance(MultiStackRunner._kotlin_source_files(Path(".")), list)
+            True
+        """
+        return cls._dedup_files(cls._iter_native_files(workspace_path, _KOTLIN_SOURCE_EXTENSIONS))
 
     @classmethod
     def _iter_native_files(cls, workspace_path: Path, extensions: Tuple[str, ...]) -> List[Path]:
@@ -2132,6 +2193,342 @@ class MultiStackRunner:
                 ))
 
     @classmethod
+    def _bridge_kotlin_toolchain(
+        cls,
+        workspace_path: Path,
+        env: Dict[str, str],
+        deadline: float,
+        runs: List[NativeToolRun],
+        blocking: List[MultiStackViolation],
+        warnings: List[MultiStackViolation],
+    ) -> Dict[str, Any]:
+        """Executa o runner Kotlin (``detekt``) e o gate opt-in do Gradle lint.
+
+        TICKET-SGA-14 (Fase B). Roda SEMPRE que houver fontes ``.kt``/``.kts`` ou
+        manifesto Gradle, independentemente da stack primária. ``detekt`` é o
+        runner principal e retorna código ≠ 0 quando encontra achados; por isso o
+        relatório XML (em diretório TEMPORÁRIO, nunca no repo-alvo) é validado
+        ANTES de confiar no código de saída. Ferramenta ausente NÃO bloqueia, mas
+        deixa ``kotlin_analyzed=False`` para o orquestrador decidir INCONCLUSIVE.
+
+        Exemplo:
+            >>> info = MultiStackRunner._bridge_kotlin_toolchain(
+            ...     Path("/tmp"), {}, time.monotonic(), [], [], [])
+            >>> isinstance(info["kotlin_runner_status"], dict)
+            True
+        """
+        kotlin_files = cls._kotlin_source_files(workspace_path)
+        executable_files = [f for f in kotlin_files if f.suffix.lower() == _KOTLIN_EXECUTABLE_EXTENSION]
+        kotlin_count = len(executable_files)
+        status_map: Dict[str, str] = {}
+        analyzed = False
+        info: Dict[str, Any] = {
+            "kotlin_sources_count": kotlin_count,
+            "kotlin_analyzed": False,
+            "kotlin_runner_status": status_map,
+        }
+        if not kotlin_files and not cls._has_gradle_capability(workspace_path):
+            return info
+
+        # ── Runner principal: detekt ──────────────────────────────────────────
+        detekt_bin = cls._resolve_native_tool(workspace_path, "detekt")
+        if kotlin_count == 0:
+            detail = "nenhum arquivo .kt executável encontrado"
+            runs.append(NativeToolRun(tool="detekt", status="skipped", detail=detail))
+            status_map["detekt"] = f"skipped: {detail}"
+        elif detekt_bin is None:
+            detail = "detekt ausente (PATH); instale detekt-cli"
+            runs.append(NativeToolRun(tool="detekt", status="skipped", detail=detail))
+            status_map["detekt"] = f"skipped: {detail}"
+        else:
+            analyzed = cls._run_detekt(
+                workspace_path, detekt_bin, executable_files, env, deadline, runs, blocking, warnings,
+                status_map,
+            )
+
+        # ── gradlew lint: sempre opt-in explícito ─────────────────────────────
+        gradle_status, gradle_detail = cls._bridge_gradle_lint(
+            workspace_path, env, deadline, runs, blocking, warnings,
+        )
+        status_map["gradle_lint"] = (
+            f"{gradle_status}: {gradle_detail}" if gradle_detail else gradle_status
+        )
+
+        info["kotlin_sources_count"] = kotlin_count
+        info["kotlin_analyzed"] = bool(analyzed)
+        info["kotlin_runner_status"] = status_map
+        return info
+
+    @classmethod
+    def _run_detekt(
+        cls,
+        workspace_path: Path,
+        detekt_bin: str,
+        executable_files: List[Path],
+        env: Dict[str, str],
+        deadline: float,
+        runs: List[NativeToolRun],
+        blocking: List[MultiStackViolation],
+        warnings: List[MultiStackViolation],
+        status_map: Dict[str, str],
+    ) -> bool:
+        """Executa o detekt sobre ``.kt`` e valida o relatório XML temporário.
+
+        Devolve ``True`` somente quando um relatório XML válido foi produzido e
+        parseado (cobertura confirmada). ``detekt`` com rc ≠ 0 e SEM relatório
+        válido é falha de ferramenta (``status="error"``).
+
+        Exemplo:
+            >>> MultiStackRunner._detekt_run_outcome(1, True)[0]
+            'executed'
+        """
+        report_dir = tempfile.mkdtemp(prefix="jev_detekt_")
+        report_path = Path(report_dir) / "detekt-report.xml"
+        try:
+            target_paths = [
+                cls._workspace_relative(workspace_path, f) for f in executable_files[:_MAX_LINT_FILES]
+            ]
+            cmd = [
+                detekt_bin, "--input", *target_paths, "--build-upon-default-config",
+                "--report", f"xml:{report_path}",
+            ]
+            output = cls._execute_native_tool("detekt", cmd, workspace_path, env, deadline, runs)
+            run = runs[-1] if runs and runs[-1].tool == "detekt" else None
+            report_valid = False
+            found: List[MultiStackViolation] = []
+            if report_path.is_file():
+                try:
+                    xml_text = report_path.read_text(encoding="utf-8", errors="replace")
+                    found = cls._parse_detekt_xml(workspace_path, xml_text)
+                    report_valid = True
+                except (ET.ParseError, OSError, ValueError) as parse_err:
+                    logger.debug("Relatório detekt inválido em %s: %s", report_path, parse_err)
+                    report_valid = False
+            returncode = run.returncode if run is not None else -1
+            status, detail, analyzed = cls._detekt_run_outcome(returncode, report_valid)
+            if run is not None:
+                run.status = status
+                if detail:
+                    run.detail = detail
+            if status == "executed" and run is not None:
+                cls._apply_native_violations(found, run, blocking, warnings)
+                status_map["detekt"] = f"executed: {len(found)} achado(s)"
+                return True
+            status_map["detekt"] = f"error: {detail or 'falha operacional no detekt'}"
+            if output:
+                logger.debug("detekt rc=%s sem relatório válido: %s", returncode, output.strip()[:200])
+            return False
+        finally:
+            shutil.rmtree(report_dir, ignore_errors=True)
+
+    @staticmethod
+    def _detekt_run_outcome(returncode: int, report_valid: bool) -> Tuple[str, Optional[str], bool]:
+        """Classifica a execução do detekt sem confundir achados com crash (puro).
+
+        O detekt retorna código ≠ 0 quando ENCONTRA ACHADOS; o código de saída
+        isolado não é falha de ferramenta. Só há falha operacional quando o
+        relatório XML não existe/é inválido. Devolve ``(status, detail, analyzed)``.
+
+        Exemplo:
+            >>> MultiStackRunner._detekt_run_outcome(1, True)
+            ('executed', None, True)
+            >>> MultiStackRunner._detekt_run_outcome(2, False)[0]
+            'error'
+        """
+        if report_valid:
+            return "executed", None, True
+        if returncode != 0:
+            return "error", (
+                f"detekt retornou rc={returncode} SEM relatório XML válido "
+                "(crash ou saída ilegível); cobertura não confirmada"
+            ), False
+        return "error", (
+            "detekt executou sem gerar relatório XML válido; cobertura não confirmada"
+        ), False
+
+    @classmethod
+    def _parse_detekt_xml(cls, workspace_path: Path, xml_text: str) -> List[MultiStackViolation]:
+        """Converte o relatório XML (formato checkstyle) do detekt em violações.
+
+        Função pura sobre a string XML: não lê arquivos além da resolução de
+        caminhos. ``severity=error`` → bloqueio (``lint_error``);
+        ``warning``/``info`` → alerta estrutural (``lint_warning``). Entidades XML
+        (``&amp;``, ``&lt;``...) são decodificadas pelo parser. O caminho é
+        normalizado relativo ao workspace via ``_workspace_relative``. Levanta
+        ``xml.etree.ElementTree.ParseError`` para XML malformado.
+
+        Exemplo:
+            >>> xml = ('<checkstyle><file name="a.kt"><error line="3" column="2" '
+            ...        'severity="warning" message="x" source="detekt.MagicNumber"/>'
+            ...        '</file></checkstyle>')
+            >>> v = MultiStackRunner._parse_detekt_xml(Path("."), xml)[0]
+            >>> (v.category, v.line_number, v.column_number)
+            ('lint_warning', 3, 2)
+        """
+        root = ET.fromstring(xml_text)
+        violations: List[MultiStackViolation] = []
+        for file_node in root.findall("file"):
+            raw_name = file_node.get("name") or ""
+            if raw_name and Path(raw_name).is_absolute():
+                rel_name = cls._workspace_relative(workspace_path, raw_name)
+            else:
+                rel_name = raw_name
+            for error_node in file_node.findall("error"):
+                severity = (error_node.get("severity") or "warning").lower()
+                category = "lint_error" if severity == "error" else "lint_warning"
+                source = error_node.get("source") or "detekt"
+                rule = source.rsplit(".", 1)[-1] if "." in source else source
+                try:
+                    line = int(error_node.get("line") or 1)
+                except ValueError:
+                    line = 1
+                try:
+                    column = int(error_node.get("column") or 0)
+                except ValueError:
+                    column = 0
+                violations.append(cls._make_native_violation(
+                    workspace_path,
+                    f"DETEKT_{cls._slugify_rule(rule)}",
+                    category,
+                    rel_name,
+                    line,
+                    error_node.get("message") or "",
+                    suggestion=None,
+                    column_number=column,
+                ))
+        return violations
+
+    @classmethod
+    def _bridge_gradle_lint(
+        cls,
+        workspace_path: Path,
+        env: Dict[str, str],
+        deadline: float,
+        runs: List[NativeToolRun],
+        blocking: List[MultiStackViolation],
+        warnings: List[MultiStackViolation],
+    ) -> Tuple[str, Optional[str]]:
+        """Gate opt-in do ``gradlew lint`` (nunca roda por padrão).
+
+        ``gradlew lint`` escreve artefatos de build no repositório-alvo; por isso
+        exige ``JEV_KOTLIN_GRADLE_LINT=1`` E SDK Android detectado. Devolve
+        ``(status, detalhe)`` com status em ``executed``/``skipped``/``error``.
+
+        Exemplo:
+            >>> MultiStackRunner._bridge_gradle_lint(
+            ...     Path("/tmp"), {}, time.monotonic(), [], [], [])[0]
+            'skipped'
+        """
+        if os.environ.get(_KOTLIN_GRADLE_LINT_ENV) != "1":
+            detail = (
+                "opt-in ausente (JEV_KOTLIN_GRADLE_LINT=1); execução escreveria "
+                "artefatos de build no repo-alvo"
+            )
+            runs.append(NativeToolRun(tool="gradle_lint", status="skipped", detail=detail))
+            return "skipped", detail
+
+        gradlew = workspace_path / "gradlew"
+        if not gradlew.is_file():
+            detail = "gradlew ausente na raiz do workspace"
+            runs.append(NativeToolRun(tool="gradle_lint", status="skipped", detail=detail))
+            return "skipped", detail
+
+        sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+        if not sdk or not Path(sdk).is_dir():
+            detail = "SDK Android ausente (ANDROID_HOME/ANDROID_SDK_ROOT)"
+            runs.append(NativeToolRun(tool="gradle_lint", status="skipped", detail=detail))
+            return "skipped", detail
+
+        output = cls._execute_native_tool(
+            "gradle_lint",
+            [str(gradlew), ":app:lintDebug", "--no-daemon"],
+            workspace_path, env, deadline, runs,
+        )
+        run = runs[-1] if runs and runs[-1].tool == "gradle_lint" else None
+        if output is None or run is None:
+            return "error", "gradlew lint não produziu saída utilizável"
+        report = cls._find_android_lint_report(workspace_path)
+        if report is None:
+            run.status = "error"
+            run.detail = "relatório XML do Android lint não encontrado após a execução"
+            return "error", run.detail
+        try:
+            xml_text = report.read_text(encoding="utf-8", errors="replace")
+            found = cls._parse_android_lint_xml(workspace_path, xml_text)
+        except (ET.ParseError, OSError, ValueError) as parse_err:
+            run.status = "error"
+            run.detail = f"relatório do Android lint ilegível: {parse_err}"
+            return "error", run.detail
+        cls._apply_native_violations(found, run, blocking, warnings)
+        return "executed", f"{len(found)} achado(s)"
+
+    @classmethod
+    def _find_android_lint_report(cls, workspace_path: Path) -> Optional[Path]:
+        """Localiza o relatório XML do Android lint sob ``**/build/reports``.
+
+        Exemplo:
+            >>> MultiStackRunner._find_android_lint_report(Path("/tmp")) is None
+            True
+        """
+        for pattern in (
+            "app/build/reports/lint-results-debug.xml",
+            "build/reports/lint-results-debug.xml",
+            "*/build/reports/lint-results-debug.xml",
+            "*/*/build/reports/lint-results-debug.xml",
+        ):
+            for candidate in workspace_path.glob(pattern):
+                if candidate.is_file():
+                    return candidate
+        for candidate in workspace_path.glob("**/build/reports/lint-results-*.xml"):
+            if candidate.is_file():
+                return candidate
+        return None
+
+    @classmethod
+    def _parse_android_lint_xml(cls, workspace_path: Path, xml_text: str) -> List[MultiStackViolation]:
+        """Converte o relatório XML do Android lint (``<issues>``) em violações.
+
+        ``severity`` ``Error``/``Fatal`` → bloqueio; demais → alerta estrutural.
+
+        Exemplo:
+            >>> xml = ('<issues><issue id="X" severity="Error" message="m">'
+            ...        '<location file="a.kt" line="2" column="4"/></issue></issues>')
+            >>> MultiStackRunner._parse_android_lint_xml(Path("."), xml)[0].category
+            'lint_error'
+        """
+        root = ET.fromstring(xml_text)
+        violations: List[MultiStackViolation] = []
+        for issue in root.findall("issue"):
+            severity = (issue.get("severity") or "warning").lower()
+            category = "lint_error" if severity in ("error", "fatal") else "lint_warning"
+            issue_id = issue.get("id") or "android_lint"
+            location = issue.find("location")
+            raw_file = location.get("file") if location is not None else ""
+            if raw_file and Path(str(raw_file)).is_absolute():
+                rel = cls._workspace_relative(workspace_path, str(raw_file))
+            else:
+                rel = raw_file or ""
+            try:
+                line = int(location.get("line") or 1) if location is not None else 1
+            except ValueError:
+                line = 1
+            try:
+                column = int(location.get("column") or 0) if location is not None else 0
+            except ValueError:
+                column = 0
+            violations.append(cls._make_native_violation(
+                workspace_path,
+                f"ANDROID_LINT_{cls._slugify_rule(issue_id)}",
+                category,
+                rel,
+                line,
+                issue.get("message") or "",
+                suggestion="Resolva o achado do Android lint antes da entrega.",
+                column_number=column,
+            ))
+        return violations
+
+    @classmethod
     def _execute_native_tool(
         cls,
         tool: str,
@@ -2301,6 +2698,10 @@ class MultiStackRunner:
         base["native_skipped_tools"] = native.get("skipped_tools") or {}
         base["native_critical_failures"] = native.get("critical_failures") or []
         base["native_inconclusive_reasons"] = native.get("inconclusive_reasons") or []
+        # TICKET-SGA-14: cobertura Kotlin propagada para o ramo JS/TS.
+        base["native_kotlin_sources_count"] = int(native.get("kotlin_sources_count", 0) or 0)
+        base["native_kotlin_analyzed"] = bool(native.get("kotlin_analyzed", False))
+        base["native_kotlin_runner_status"] = dict(native.get("kotlin_runner_status") or {})
         return base
 
     @classmethod
@@ -2425,6 +2826,7 @@ class MultiStackRunner:
         message: str,
         snippet_cache: Optional[Dict[str, List[str]]] = None,
         suggestion: Optional[str] = None,
+        column_number: int = 0,
     ) -> MultiStackViolation:
         """Constrói uma ``MultiStackViolation`` normalizada a partir de um diagnóstico nativo.
 
@@ -2448,6 +2850,7 @@ class MultiStackRunner:
             code_snippet=snippet,
             message=message[:500],
             suggestion=suggestion or cls._native_suggestion(rule_id, category),
+            column_number=max(int(column_number or 0), 0),
         )
 
     @classmethod
@@ -2474,6 +2877,10 @@ class MultiStackRunner:
             return RULE_SUGGESTIONS["CLIPPY_LINT"]
         if rule_id.startswith("DART_"):
             return RULE_SUGGESTIONS["DART_ANALYZE"]
+        if rule_id.startswith("DETEKT_"):
+            return "Corrija o achado do detekt (runner principal Kotlin) antes da entrega."
+        if rule_id.startswith("ANDROID_LINT_"):
+            return "Resolva o achado do Android lint antes da entrega."
         if category == "lint_error":
             return "Corrija o erro apontado pelo linter configurado no projeto antes da entrega."
         if category == "lint_warning":

@@ -563,7 +563,7 @@ _ALL_LAYERS = (
 
 _NATIVE_RULE_PREFIXES = (
     "TSC_", "ESLINT_", "BIOME_", "OXLINT_", "RUFF_", "MYPY_",
-    "GOVET_", "CLIPPY_", "DART_",
+    "GOVET_", "CLIPPY_", "DART_", "DETEKT_", "ANDROID_LINT_",
 )
 
 
@@ -695,6 +695,7 @@ def _run_layer1_native_bridge(target_path: Path, stack: str, audit_mode: str) ->
         "layer_status": "skipped", "critical_failures": [],
         "inconclusive_reasons": ["bridge nativa indisponível (fail-open removido)"],
         "skipped_tools": {},
+        "kotlin_sources_count": 0, "kotlin_analyzed": False, "kotlin_runner_status": {},
     }
     bridge = getattr(MultiStackRunner, "run_native_bridge", None)
     if not callable(bridge):
@@ -720,6 +721,9 @@ def _run_layer1_native_bridge(target_path: Path, stack: str, audit_mode: str) ->
         "critical_failures": res.get("critical_failures") or [],
         "inconclusive_reasons": res.get("inconclusive_reasons") or [],
         "skipped_tools": res.get("skipped_tools") or {},
+        "kotlin_sources_count": int(res.get("kotlin_sources_count", 0) or 0),
+        "kotlin_analyzed": bool(res.get("kotlin_analyzed", False)),
+        "kotlin_runner_status": dict(res.get("kotlin_runner_status") or {}),
     }
 
 
@@ -743,6 +747,8 @@ def _layer2_unavailable(reason: str, status: str = "not_executed") -> Dict[str, 
         "engine": "unavailable",
         "languages": [],
         "languages_skipped": [],
+        "languages_parsed": [],
+        "kotlin_sources_parsed": 0,
         "files_scanned": 0,
     }
 
@@ -814,6 +820,8 @@ def _run_layer2_meta_rules(target_path: Path, audit_mode: str) -> Dict[str, Any]
                 "degraded": bool(res.get("degraded") or degraded_lexical),
                 "languages": list(res.get("languages") or []),
                 "languages_skipped": list(res.get("languages_skipped") or []),
+                "languages_parsed": list(res.get("languages_parsed") or []),
+                "kotlin_sources_parsed": int(res.get("kotlin_sources_parsed", 0) or 0),
                 "files_scanned": files_scanned,
             }
         scan = getattr(TreeSitterGuard, "scan_workspace", None)
@@ -845,6 +853,8 @@ def _run_layer2_meta_rules(target_path: Path, audit_mode: str) -> Dict[str, Any]
             "engine": "tree_sitter_legacy_scan",
             "languages": [],
             "languages_skipped": [],
+            "languages_parsed": [],
+            "kotlin_sources_parsed": 0,
             "files_scanned": 0,
         }
     except Exception as exc:  # noqa: BLE001 — falha reportada, nunca fail-open silencioso
@@ -880,6 +890,8 @@ def _layer2_from_js_scan(ast_scan: Dict[str, Any]) -> Dict[str, Any]:
             "degraded": False,
             "languages": [],
             "languages_skipped": [],
+            "languages_parsed": [],
+            "kotlin_sources_parsed": 0,
             "files_scanned": int(ast_scan.get("tree_sitter_files", 0) or 0),
         }
     state = str(raw.get("layer_status") or "executed")
@@ -897,6 +909,8 @@ def _layer2_from_js_scan(ast_scan: Dict[str, Any]) -> Dict[str, Any]:
         "degraded": bool(raw.get("degraded")),
         "languages": list(raw.get("languages") or []),
         "languages_skipped": list(raw.get("languages_skipped") or []),
+        "languages_parsed": list(raw.get("languages_parsed") or []),
+        "kotlin_sources_parsed": int(raw.get("kotlin_sources_parsed", 0) or 0),
         "files_scanned": int(raw.get("files_scanned", raw.get("total_files", 0)) or 0),
     }
 
@@ -975,6 +989,81 @@ def _non_js_static_verdict(
     if static_verdict == VerdictState.VERIFIED_FAIL.value:
         return False, VerdictState.VERIFIED_FAIL.value, "REJECTED", "blocking"
     return True, VerdictState.VERIFIED_PASS.value, "APPROVED", "approved"
+
+
+def _kotlin_coverage_fields(
+    bridge: Dict[str, Any],
+    tree_sitter: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Consolida a cobertura Kotlin (bridge detekt + Tree-Sitter) e o motivo acionável.
+
+    TICKET-SGA-14 (Fase B — invariante inegociável): Kotlin detectado e NENHUM
+    analisador executado ⇒ devolve motivo para ``INCONCLUSIVE``; nunca aprova.
+    Um analisador conta como executado quando o ``detekt`` rodou com relatório
+    válido (``kotlin_analyzed`` da bridge) OU quando a gramática Tree-Sitter
+    realmente analisou um arquivo Kotlin (``languages_parsed``). Gramática
+    indisponível aparece em ``languages_skipped`` com motivo explícito.
+
+    Exemplo:
+        >>> fields, reason = _kotlin_coverage_fields(
+        ...     {"kotlin_sources_count": 2, "kotlin_analyzed": False},
+        ...     {"languages": ["kotlin"], "languages_skipped": ["kotlin"], "languages_parsed": []})
+        >>> (fields["kotlin_sources_count"], fields["kotlin_analyzed"], reason is not None)
+        (2, False, True)
+    """
+    bridge = bridge or {}
+    tree_sitter = tree_sitter or {}
+    count = int(
+        bridge.get("kotlin_sources_count", bridge.get("native_kotlin_sources_count", 0)) or 0
+    )
+    analyzed = bool(
+        bridge.get("kotlin_analyzed", bridge.get("native_kotlin_analyzed", False))
+    )
+    raw_status = (
+        bridge.get("kotlin_runner_status")
+        or bridge.get("native_kotlin_runner_status")
+        or {}
+    )
+    runner_status: Dict[str, str] = {str(key): str(value) for key, value in dict(raw_status).items()}
+
+    parsed_languages = {str(item) for item in (tree_sitter.get("languages_parsed") or [])}
+    skipped_languages = {str(item) for item in (tree_sitter.get("languages_skipped") or [])}
+    raw_kotlin_parsed = tree_sitter.get("kotlin_sources_parsed")
+    if raw_kotlin_parsed is None:
+        # Payload legado sem o contador dedicado: usa a presença da gramática.
+        kotlin_parsed = 1 if "kotlin" in parsed_languages else 0
+    else:
+        kotlin_parsed = int(raw_kotlin_parsed or 0)
+    if kotlin_parsed > 0:
+        analyzed = True
+        runner_status.setdefault(
+            "tree_sitter",
+            f"executed: {kotlin_parsed} fonte(s) .kt analisada(s) pela gramática Kotlin",
+        )
+    elif "kotlin" in skipped_languages:
+        runner_status.setdefault(
+            "tree_sitter",
+            "skipped: gramática Tree-Sitter Kotlin indisponível (tree_sitter_kotlin ausente)",
+        )
+    elif count > 0:
+        runner_status.setdefault(
+            "tree_sitter",
+            "skipped: nenhum arquivo .kt efetivamente analisado pela gramática",
+        )
+
+    reason: Optional[str] = None
+    if count > 0 and not analyzed:
+        runner_status.setdefault("detekt", "skipped: detekt ausente (PATH); instale detekt-cli")
+        reason = (
+            f"Kotlin detectado ({count} fontes) sem analisador executado: "
+            "instale detekt (detekt-cli) ou habilite a gramática Kotlin (tree_sitter_kotlin)"
+        )
+    fields = {
+        "kotlin_sources_count": count,
+        "kotlin_analyzed": analyzed,
+        "kotlin_runner_status": runner_status,
+    }
+    return fields, reason
 
 
 async def _quality_guard_core(
@@ -1253,6 +1342,14 @@ async def _quality_guard_core(
                 list(ast_scan.get("inconclusive_reasons") or [])
                 + list(layer2.get("inconclusive_reasons") or [])
             ))
+            # TICKET-SGA-14: cobertura Kotlin obrigatória — sem analisador não aprova.
+            kotlin_bridge = dict(ast_scan)
+            kotlin_bridge.setdefault(
+                "kotlin_sources_count", int(detection.get("kotlin_sources_count", 0) or 0)
+            )
+            kotlin_fields, kotlin_reason = _kotlin_coverage_fields(kotlin_bridge, layer2)
+            if kotlin_reason:
+                inconclusive.append(kotlin_reason)
             static_verdict = _static_verdict_state(
                 list(critical_failures), len(blocking_violations), inconclusive,
             )
@@ -1333,6 +1430,7 @@ async def _quality_guard_core(
                 layer1_toolchain_diagnostics=layer1_diags,
                 toolchain_status=toolchain_status,
                 layer2_meta_rule_violations=layer2_viols,
+                **kotlin_fields,
                 **coverage,
                 message=message,
             ).model_dump()
@@ -1343,7 +1441,11 @@ async def _quality_guard_core(
         layer1_warnings = _coerce_violations(layer1["warnings"], LinterDiagnostic)
         toolchain_status = _coerce_violations(layer1["tools"], ToolchainToolStatus)
         critical_failures = layer1.get("critical_failures") or []
-        inconclusive = layer1.get("inconclusive_reasons") or []
+        inconclusive = list(layer1.get("inconclusive_reasons") or [])
+        # TICKET-SGA-14: cobertura Kotlin obrigatória no ramo não-JS.
+        kotlin_fields, kotlin_reason = _kotlin_coverage_fields(layer1, None)
+        if kotlin_reason:
+            inconclusive.append(kotlin_reason)
         non_js_skips = {
             LAYER_AST_GUARD: "AST Guard Python não aplicável à stack da linguagem",
             LAYER_SCREENER: "Screener Python não aplicável à stack da linguagem",
@@ -1420,6 +1522,7 @@ async def _quality_guard_core(
             resultado_audit=resultado or None,
             layer1_toolchain_diagnostics=layer1_blocking + layer1_warnings,
             toolchain_status=toolchain_status,
+            **kotlin_fields,
             **coverage,
             message=message,
         ).model_dump()
@@ -1439,8 +1542,9 @@ async def _quality_guard_core(
         )
         if gradle_declared:
             missing_hint += (
-                f" Capability ANDROID_GRADLE detectada, mas o runner Gradle/Kotlin pertence ao "
-                f"{GRADLE_RUNNER_TICKET} (Fase B) e NÃO é executável nesta fase."
+                " Capability ANDROID_GRADLE detectada: a análise Kotlin (detekt como runner "
+                "principal + Tree-Sitter quando a gramática existir) roda pela bridge nativa, "
+                "mas não há suíte de testes mapeada para aprovação automática."
             )
         reason = (
             f"stack '{stack}' sem runner de testes mapeado; nenhuma camada executada. "
@@ -1448,6 +1552,14 @@ async def _quality_guard_core(
             f"Manifestos procurados: {', '.join(probed)}. "
             f"Diretórios varridos: {', '.join(scanned)}. {missing_hint}"
         )
+        # TICKET-SGA-14: declara a contagem Kotlin e o motivo de cobertura. Neste
+        # ramo (sem runner de suíte) nenhum analisador Kotlin é executado, então
+        # o motivo INCONCLUSIVO é honesto — nunca há aprovação.
+        kotlin_fields, kotlin_reason = _kotlin_coverage_fields(
+            {"kotlin_sources_count": int(detection.get("kotlin_sources_count", 0) or 0)}, None,
+        )
+        if kotlin_reason:
+            reason = f"{reason} {kotlin_reason}"
         coverage = _layer_coverage(
             [],
             statuses={layer: "not_applicable" for layer in _ALL_LAYERS},
@@ -1472,6 +1584,7 @@ async def _quality_guard_core(
             pedido_audit=pedido or None,
             resultado_audit=resultado or None,
             **detection_fields,
+            **kotlin_fields,
             **coverage,
             message=(
                 f"🚨 [Stack {stack} INCONCLUSIVE] Nenhum runner determinístico mapeado. "
@@ -1860,6 +1973,16 @@ async def _quality_guard_core(
             if not layer_reasons:
                 layer_reasons = [f"{layer_id} terminou com status={state}"]
             inconclusive_reasons.extend(layer_reasons)
+
+    # TICKET-SGA-14: cobertura Kotlin obrigatória no ramo Python. Detekt é o
+    # runner principal; Tree-Sitter conta apenas quando a gramática realmente
+    # analisou `.kt` (``languages_parsed``). Sem analisador, adiciona motivo que
+    # leva o gate a INCONCLUSIVE. Reatribui ``interpreter_fields`` para que os
+    # retornos seguintes carreguem os campos Kotlin sem duplicação.
+    kotlin_fields, kotlin_reason = _kotlin_coverage_fields(layer1, layer2)
+    if kotlin_reason:
+        inconclusive_reasons.append(kotlin_reason)
+    interpreter_fields = {**interpreter_fields, **kotlin_fields}
 
     # Bloqueio determinístico combinado. Em modo diagnóstico a Camada 1
     # (NeedleASTGuard) NÃO barrou acima: suas violações entram no payload final
