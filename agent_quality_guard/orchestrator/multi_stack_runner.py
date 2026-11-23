@@ -158,6 +158,56 @@ _NODE_WORKSPACE_GLOBS: Tuple[str, ...] = (
     "libs/*/package.json", "services/*/package.json",
 )
 
+# TICKET-SGA-13: capability Gradle/Kotlin é apenas DETECTADA e DECLARADA nesta
+# fase. O runner real de Gradle é o TICKET-SGA-14 (Fase B) e NÃO pode ser
+# executado aqui: nunca entra em ``_EXECUTABLE_STACKS``.
+_GRADLE_MANIFESTS: Tuple[str, ...] = (
+    "build.gradle", "build.gradle.kts", "settings.gradle",
+    "settings.gradle.kts", "gradlew",
+)
+GRADLE_RUNNER_TICKET = "TICKET-SGA-14"
+
+# Suíte pytest real também é evidência de capability Python (TICKET-SGA-13).
+# Sem isso, um repositório cuja única evidência Python vive em
+# ``tests/**/test_*.py`` era classificado como ``UNKNOWN``.
+_PYTHON_TEST_GLOBS: Tuple[str, ...] = (
+    "tests/**/test_*.py",
+    "tests/**/*_test.py",
+    "test_*.py",
+    "*_test.py",
+)
+
+# Manifestos canônicos procurados pela detecção multi-projeto (Item 3).
+_CANONICAL_MANIFESTS: Tuple[str, ...] = (
+    *_PYTHON_MANIFESTS,
+    *_NODE_MANIFESTS,
+    *_TS_MANIFESTS,
+    *_RUST_MANIFESTS,
+    *_GO_MANIFESTS,
+    *_DART_MANIFESTS,
+    *_GRADLE_MANIFESTS,
+)
+
+# Precedência determinística e estável das capabilities detectadas.
+_CAPABILITY_PRECEDENCE: Tuple[str, ...] = (
+    "PYTHON_GENERIC",
+    "REACT_NATIVE_EXPO",
+    "NODE_TS_BUN",
+    "NODE_JS_GENERIC",
+    "RUST_CARGO",
+    "GO_MODULE",
+    "DART_FLUTTER",
+    "ANDROID_GRADLE",
+)
+
+# Profundidade máxima da varredura multi-projeto (raiz + 2 níveis).
+_MAX_DETECTION_DEPTH = 2
+_DETECTION_EXCLUDED_DIRS: frozenset[str] = frozenset({
+    ".git", ".venv", "venv", "env", "node_modules", "__pycache__",
+    "build", "dist", "target", ".tox", ".mypy_cache", ".pytest_cache",
+    ".ruff_cache", "coverage", "htmlcov",
+})
+
 
 def _get_file_suppressed_rules_js(lines: List[str]) -> set[str]:
     """Extrai regras suprimidas globalmente no arquivo via diretiva de cabeçalho.
@@ -302,14 +352,16 @@ class MultiStackRunner:
             >>> MultiStackRunner._has_any_manifest(Path("."), ("manifesto-xyz.toml",))
             False
         """
-        return any((workspace_path / name).exists() for name in names)
+        return any(os.path.exists(workspace_path / name) for name in names)
 
     @classmethod
     def _has_python_capability(cls, workspace_path: Path) -> bool:
-        """Detecta Python por manifesto real ou fontes ``.py`` na raiz/pacote base.
+        """Detecta Python por manifesto, fontes ``.py`` ou suíte pytest real.
 
         Critério aberto: nenhum nome de repositório ou arquivo específico de
-        projeto; apenas a presença de manifestos canônicos ou código Python.
+        projeto; apenas a presença de manifestos canônicos, código Python ou
+        evidência de suíte pytest (``tests/**/test_*.py``, ``tests/**/*_test.py``,
+        ``test_*.py``/``*_test.py`` na raiz — TICKET-SGA-13).
 
         Exemplo:
             >>> isinstance(MultiStackRunner._has_python_capability(Path(".")), bool)
@@ -323,7 +375,23 @@ class MultiStackRunner:
             base = workspace_path / subdir
             if base.is_dir() and any(base.glob("*.py")):
                 return True
+        for pattern in _PYTHON_TEST_GLOBS:
+            if any(workspace_path.glob(pattern)):
+                return True
         return False
+
+    @staticmethod
+    def _has_gradle_capability(workspace_path: Path) -> bool:
+        """Detecta capability Gradle/Kotlin por manifestos canônicos.
+
+        Apenas detecção/declaração: o runner Gradle é o ``TICKET-SGA-14`` (Fase B)
+        e não é executável nesta fase.
+
+        Exemplo:
+            >>> isinstance(MultiStackRunner._has_gradle_capability(Path(".")), bool)
+            False
+        """
+        return any((workspace_path / name).exists() for name in _GRADLE_MANIFESTS)
 
     @staticmethod
     def _read_package_json(workspace_path: Path) -> Dict[str, Any]:
@@ -371,38 +439,150 @@ class MultiStackRunner:
                 dependency_names.update(str(name) for name in block)
         return bool(dependency_names & {"react-native", "expo"})
 
+    @classmethod
+    def _capabilities_in_directory(cls, directory: Path) -> List[str]:
+        """Lista todas as capabilities presentes em UM diretório (sem precedência).
+
+        Usado pela detecção multi-projeto (TICKET-SGA-13). Diferente de
+        ``_detect_single_stack``, devolve TODAS as capabilities simultâneas —
+        ex.: um diretório com suíte pytest e ``build.gradle.kts`` retorna
+        ``["PYTHON_GENERIC", "ANDROID_GRADLE"]``.
+
+        Exemplo:
+            >>> isinstance(MultiStackRunner._capabilities_in_directory(Path(".")), list)
+            True
+        """
+        found: List[str] = []
+        if cls._has_python_capability(directory):
+            found.append("PYTHON_GENERIC")
+        if cls._has_node_capability(directory):
+            if cls._is_react_native_workspace(directory):
+                found.append("REACT_NATIVE_EXPO")
+            elif cls._is_node_ts_bun_workspace(directory):
+                found.append("NODE_TS_BUN")
+            else:
+                found.append("NODE_JS_GENERIC")
+        if cls._has_any_manifest(directory, _RUST_MANIFESTS):
+            found.append("RUST_CARGO")
+        if cls._has_any_manifest(directory, _GO_MANIFESTS):
+            found.append("GO_MODULE")
+        if cls._has_any_manifest(directory, _DART_MANIFESTS):
+            found.append("DART_FLUTTER")
+        if cls._has_gradle_capability(directory):
+            found.append("ANDROID_GRADLE")
+        return found
+
+    @classmethod
+    def _detect_single_stack(cls, workspace_path: Path) -> str:
+        """Resolve a stack única do diretório pela precedência canônica.
+
+        Preserva exatamente o contrato histórico de ``detect_stack``: Gradle
+        NUNCA assume a stack executável nesta fase. ``ANDROID_GRADLE`` só é
+        declarada em ``detect_capabilities``.
+
+        Exemplo:
+            >>> MultiStackRunner._detect_single_stack(Path("/tmp")) in {
+            ...     "UNKNOWN", "PYTHON_GENERIC"}
+            True
+        """
+        present = set(cls._capabilities_in_directory(Path(workspace_path)))
+        for stack in _CAPABILITY_PRECEDENCE:
+            if stack == "ANDROID_GRADLE":
+                continue
+            if stack in present:
+                return stack
+        return "UNKNOWN"
+
+    @classmethod
+    def _iter_detection_dirs(cls, workspace_path: Path) -> List[str]:
+        """Lista diretórios relativos (``.``, depth <= 2) para a varredura multi-projeto.
+
+        Ordem determinística (raiz primeiro, depois ordem lexicográfica) e poda
+        de diretórios de build/dependências.
+
+        Exemplo:
+            >>> MultiStackRunner._iter_detection_dirs(Path("/tmp"))[0]
+            '.'
+        """
+        results: List[str] = ["."]
+        base = Path(workspace_path)
+        for dirpath, dirnames, _filenames in os.walk(base):
+            current = Path(dirpath)
+            rel = current.relative_to(base)
+            depth = 0 if str(rel) == "." else len(rel.parts)
+            dirnames[:] = sorted(
+                name for name in dirnames
+                if name not in _DETECTION_EXCLUDED_DIRS
+                and not name.startswith(".")
+                and depth < _MAX_DETECTION_DEPTH
+            )
+            for name in dirnames:
+                results.append((rel / name).as_posix() if str(rel) != "." else name)
+        return results
+
+    @classmethod
+    def detect_capabilities(cls, workspace_path: Path) -> Dict[str, Any]:
+        """Detecta capabilities multi-projeto sem quebrar a ``stack`` singular.
+
+        Retorno determinístico (TICKET-SGA-13):
+        - ``stack``: MESMO valor de ``detect_stack`` (dispatch/compatibilidade);
+        - ``detected_stacks``: todas as capabilities da raiz + subdiretórios até
+          profundidade 2, ordenadas pela precedência canônica;
+        - ``detected_projects``: raízes relativas (subdiretórios) com manifesto
+          canônico;
+        - ``probed_manifests``: manifestos canônicos procurados;
+        - ``scanned_dirs``: diretórios relativos varridos.
+
+        Exemplo:
+            >>> caps = MultiStackRunner.detect_capabilities(Path("."))
+            >>> caps["stack"] == MultiStackRunner.detect_stack(Path("."))
+            True
+        """
+        workspace_path = Path(workspace_path)
+        stack = cls._detect_single_stack(workspace_path)
+
+        found: set[str] = set()
+        detected_projects: List[str] = []
+        scanned_dirs: List[str] = []
+        for rel_dir in cls._iter_detection_dirs(workspace_path):
+            scanned_dirs.append(rel_dir)
+            directory = workspace_path if rel_dir == "." else workspace_path / rel_dir
+            if not directory.is_dir():
+                continue
+            try:
+                found.update(cls._capabilities_in_directory(directory))
+            except OSError as scan_err:
+                # Diretório sem permissão de leitura: registro honesto no log e
+                # segue a varredura (nunca derruba a detecção).
+                logger.debug("Diretório não legível na detecção (%s): %s", directory, scan_err)
+                continue
+            if rel_dir != "." and cls._has_any_manifest(directory, _CANONICAL_MANIFESTS):
+                detected_projects.append(rel_dir)
+
+        detected_stacks = [stack_name for stack_name in _CAPABILITY_PRECEDENCE if stack_name in found]
+        return {
+            "stack": stack,
+            "detected_stacks": detected_stacks,
+            "detected_projects": sorted(set(detected_projects)),
+            "probed_manifests": list(_CANONICAL_MANIFESTS),
+            "scanned_dirs": scanned_dirs,
+        }
+
     @staticmethod
     def detect_stack(workspace_path: Path) -> str:
         """Classifica a stack por CAPABILITY aberta (zero nome de projeto/arquivo pessoal).
 
-        Precedência determinística entre capabilities simultâneas:
-        Python (manifesto/fontes) > React Native (dependência declarada) >
-        Node/TS/Bun com suíte > Node puro > Rust > Go > Dart > ``UNKNOWN``.
+        Delega à detecção multi-projeto (TICKET-SGA-13) preservando o contrato
+        histórico de stack única: Python (manifesto/fontes/suíte pytest) >
+        React Native (dependência declarada) > Node/TS/Bun com suíte > Node puro
+        > Rust > Go > Dart > ``UNKNOWN``. ``ANDROID_GRADLE`` é apenas declarada
+        em ``detected_stacks`` e nunca vira stack executável nesta fase.
 
         Exemplo:
             >>> isinstance(MultiStackRunner.detect_stack(Path(".")), str)
             True
         """
-        workspace_path = Path(workspace_path)
-
-        if MultiStackRunner._has_python_capability(workspace_path):
-            return "PYTHON_GENERIC"
-
-        if MultiStackRunner._has_node_capability(workspace_path):
-            if MultiStackRunner._is_react_native_workspace(workspace_path):
-                return "REACT_NATIVE_EXPO"
-            if MultiStackRunner._is_node_ts_bun_workspace(workspace_path):
-                return "NODE_TS_BUN"
-            return "NODE_JS_GENERIC"
-
-        if MultiStackRunner._has_any_manifest(workspace_path, _RUST_MANIFESTS):
-            return "RUST_CARGO"
-        if MultiStackRunner._has_any_manifest(workspace_path, _GO_MANIFESTS):
-            return "GO_MODULE"
-        if MultiStackRunner._has_any_manifest(workspace_path, _DART_MANIFESTS):
-            return "DART_FLUTTER"
-
-        return "UNKNOWN"
+        return MultiStackRunner._detect_single_stack(Path(workspace_path))
 
     @staticmethod
     def _is_node_ts_bun_workspace(workspace_path: Path) -> bool:

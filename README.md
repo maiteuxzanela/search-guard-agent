@@ -251,6 +251,42 @@ card. Runs the full pipeline above.
   - `NOT_APPLICABLE` — target layer does not apply to the detected stack.
   - `EMERGENCY_RELEASE` — fifth attempt reached without a clean pass; the terminal circuit emits a Technical Infeasibility Report (`passed: false`, `approved_with_caveat: false`) and **never approves** without executed evidence.
 
+#### Stack/capability detection and interpreter resolution (TICKET-SGA-13)
+
+Every payload also carries the detection evidence:
+
+| Field | Meaning |
+|---|---|
+| `detected_stacks` | All capabilities found at the root and in subdirectories up to depth 2, ordered by a stable precedence. |
+| `detected_projects` | Relative subdirectory roots that own a canonical manifest (e.g. `receptor-linux`). |
+| `detection_probed_manifests` | Canonical manifests actually probed. |
+| `detection_scanned_dirs` | Relative directories actually scanned. |
+| `interpreter_used` / `interpreter_source` | The interpreter/command used for the Python suite and where it came from (`workspace_venv`, `project_venv`, `uv`, `poetry`, `pipenv`, `server_fallback`). |
+
+- **Probed manifests:** `pyproject.toml`, `setup.py`, `setup.cfg`, `Pipfile`,
+  `poetry.lock`, `requirements.txt`, `pytest.ini`, `tox.ini`, `package.json`,
+  `tsconfig.json`, `Cargo.toml`, `go.mod`, `pubspec.yaml`, `build.gradle`,
+  `build.gradle.kts`, `settings.gradle`, `settings.gradle.kts`, `gradlew`.
+- **Python capability includes real pytest suites:** a repository whose only
+  Python evidence is `tests/**/test_*.py` (or `tests/**/*_test.py`,
+  `test_*.py`/`*_test.py`) is detected as `PYTHON_GENERIC` instead of `UNKNOWN`.
+- **Gradle/Kotlin is declared only:** `ANDROID_GRADLE` appears in
+  `detected_stacks`, but it is **never** an executable stack in this phase — the
+  Gradle runner is `TICKET-SGA-14` (Phase B).
+- **`INCONCLUSIVE` is not a merit rejection.** A verdict driven by structure
+  (no mapped runner, empty workspace) or by the environment (a real module
+  missing from the `server_fallback` interpreter) means the delivery could not
+  be *proven*, not that it failed. When the resolved interpreter is
+  `server_fallback` and the suite raises `ModuleNotFoundError`/`ImportError` for
+  a real module, the verdict is `INCONCLUSIVE` with the module name, the
+  interpreter used and how to fix it; if the project's own interpreter was
+  resolved, the same import error is a real defect (`VERIFIED_FAIL`).
+- **Official path for multi-stack repositories:** point the `workspace` argument
+  at the subproject that owns its own test suite. A subproject without its own
+  suite is reported as `INCONCLUSIVE` (never a merit rejection), and the
+  `detected_projects`/`detection_scanned_dirs` fields tell you which roots were
+  found.
+
 ### 4. `needle_verify_delivery` (legacy alias — deprecated)
 
 A fully compatible alias routing to the **exact same implementation and

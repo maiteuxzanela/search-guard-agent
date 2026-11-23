@@ -878,6 +878,41 @@ class AgentQualityGuardResponse(NeedleVerifyDeliveryResponse):
             "promises, silent catch, resource leaks, SQL/eval perigosos)."
         ),
     )
+    # --- Detecção multi-projeto e interpretador (TICKET-SGA-13) ---
+    detected_stacks: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Todas as capabilities detectadas na raiz e em subdiretórios (profundidade 2), "
+            "em precedência estável. Inclui ANDROID_GRADLE como capability DECLARADA, "
+            "nunca como stack executável nesta fase."
+        ),
+    )
+    detected_projects: List[str] = Field(
+        default_factory=list,
+        description="Raízes relativas (subdiretórios) que possuem manifesto canônico.",
+    )
+    detection_probed_manifests: List[str] = Field(
+        default_factory=list,
+        description="Manifestos canônicos procurados pela detecção de capability.",
+    )
+    detection_scanned_dirs: List[str] = Field(
+        default_factory=list,
+        description="Diretórios relativos efetivamente varridos pela detecção multi-projeto.",
+    )
+    interpreter_used: Optional[str] = Field(
+        default=None,
+        description=(
+            "Interpretador/comando usado na suíte Python (ex.: caminho do .venv, "
+            "'uv run --no-sync python' ou o sys.executable do servidor)."
+        ),
+    )
+    interpreter_source: Optional[str] = Field(
+        default=None,
+        description=(
+            "Origem do interpretador: workspace_venv | project_venv | uv | poetry | "
+            "pipenv | server_fallback."
+        ),
+    )
 
 
 class AgentQualityGuardRequest(NeedleVerifyDeliveryRequest):

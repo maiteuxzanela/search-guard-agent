@@ -7,8 +7,10 @@ garantindo que os testes mais pesados de ML, hardware e inferência rodem isolad
 """
 
 import os
+import re
 import sys
 import time
+import shutil
 import logging
 import subprocess
 from pathlib import Path
@@ -28,6 +30,20 @@ HEAVY_TEST_PATTERNS = [
     "test_ipc_service.py",
     "test_ipc_client.py",
 ]
+
+# Rótulos canônicos da origem do interpretador resolvido (TICKET-SGA-13).
+INTERPRETER_WORKSPACE_VENV = "workspace_venv"
+INTERPRETER_PROJECT_VENV = "project_venv"
+INTERPRETER_UV = "uv"
+INTERPRETER_POETRY = "poetry"
+INTERPRETER_PIPENV = "pipenv"
+INTERPRETER_SERVER_FALLBACK = "server_fallback"
+
+# Falha de importação de módulo real = indício de ambiente não reproduzível
+# quando o interpretador é o fallback do servidor (TICKET-SGA-13, item 5).
+_MISSING_MODULE_PATTERN = re.compile(
+    r"(?:ModuleNotFoundError|ImportError)[^\n]*?No module named ['\"](?P<module>[^'\"]+)['\"]"
+)
 
 
 def _count_from_pytest_line(part: str) -> Tuple[int, int]:
@@ -53,6 +69,87 @@ def _count_from_pytest_line(part: str) -> Tuple[int, int]:
 
 class PytestChunkRunner:
     """Executa a suíte pytest dividida em 3 a 4 chunks sequenciais com isolamento dos testes pesados."""
+
+    @staticmethod
+    def _executable_venv_python(base: Path) -> Optional[str]:
+        """Retorna ``<base>/.venv/bin/python`` somente se existir e for executável.
+
+        Exemplo:
+            >>> PytestChunkRunner._executable_venv_python(Path("/tmp")) is None
+            True
+        """
+        candidate = base / ".venv" / "bin" / "python"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        return None
+
+    @classmethod
+    def resolve_interpreter(cls, workspace_path: str) -> Tuple[List[str], str, str]:
+        """Resolve deterministicamente o interpretador da suíte (TICKET-SGA-13).
+
+        Ordem (sem rede, sem sync, sem instalar nada):
+        1. ``.venv/bin/python`` do workspace → ``workspace_venv``;
+        2. ``.venv/bin/python`` de projeto-raiz detectado → ``project_venv``;
+        3. ``uv`` + ``uv.lock`` → ``uv run --no-sync python``;
+        4. ``poetry`` + ``poetry.lock`` → ``poetry run python``;
+        5. ``pipenv`` + ``Pipfile`` → ``pipenv run python``;
+        6. ``sys.executable`` → ``server_fallback``.
+
+        Devolve ``(command_prefix, label, source)`` onde ``command_prefix`` já
+        contém o executável (sem ``-m pytest``).
+
+        Exemplo:
+            >>> prefix, label, source = PytestChunkRunner.resolve_interpreter(".")
+            >>> isinstance(prefix, list) and isinstance(label, str) and isinstance(source, str)
+            True
+        """
+        base = Path(workspace_path)
+
+        workspace_python = cls._executable_venv_python(base)
+        if workspace_python:
+            return [workspace_python], workspace_python, INTERPRETER_WORKSPACE_VENV
+
+        try:
+            from agent_quality_guard.orchestrator.multi_stack_runner import (  # noqa: PLC0415
+                MultiStackRunner,
+            )
+            detected = MultiStackRunner.detect_capabilities(base)
+            project_roots = list(detected.get("detected_projects") or [])
+        except Exception as detection_err:  # noqa: BLE001 — detecção nunca derruba a suíte
+            logger.debug("Detecção de projeto-raiz falhou em %s: %s", base, detection_err)
+            project_roots = []
+
+        for project_root in project_roots:
+            project_python = cls._executable_venv_python(base / project_root)
+            if project_python:
+                return [project_python], project_python, INTERPRETER_PROJECT_VENV
+
+        if (base / "uv.lock").exists() and shutil.which("uv"):
+            return (
+                ["uv", "run", "--no-sync", "python"],
+                "uv run --no-sync python",
+                INTERPRETER_UV,
+            )
+        if (base / "poetry.lock").exists() and shutil.which("poetry"):
+            return ["poetry", "run", "python"], "poetry run python", INTERPRETER_POETRY
+        if (base / "Pipfile").exists() and shutil.which("pipenv"):
+            return ["pipenv", "run", "python"], "pipenv run python", INTERPRETER_PIPENV
+
+        return [sys.executable], sys.executable, INTERPRETER_SERVER_FALLBACK
+
+    @staticmethod
+    def _detect_environment_import_error(output: str) -> Optional[str]:
+        """Extrai o módulo ausente quando a falha é ``ModuleNotFoundError``/``ImportError``.
+
+        Exemplo:
+            >>> PytestChunkRunner._detect_environment_import_error(
+            ...     "ModuleNotFoundError: No module named 'flask'")
+            'flask'
+            >>> PytestChunkRunner._detect_environment_import_error("1 failed") is None
+            True
+        """
+        match = _MISSING_MODULE_PATTERN.search(output or "")
+        return match.group("module") if match else None
 
     @staticmethod
     def _partition_light_tests(light_files: List[str]) -> List[Tuple[str, List[str]]]:
@@ -227,19 +324,28 @@ class PytestChunkRunner:
         cls,
         chunk: Tuple[str, List[str]],
         workspace_path: str,
-        python_bin: str,
+        python_bin: Any,
         timeout_per_chunk: int,
+        interpreter_source: Optional[str] = None,
+        interpreter_label: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Executa um chunk individual em subprocesso pytest com isolamento de ambiente.
+
+        ``python_bin`` aceita ``str`` (compatibilidade) ou lista de prefixo
+        (``["uv", "run", "--no-sync", "python"]``), permitindo resolvedores
+        externos sem quebrar chamadas antigas.
 
         Exemplo:
             >>> res = PytestChunkRunner._execute_single_chunk(("chk", ["tests/test_cli_defaults.py"]), ".", sys.executable, 30)
             >>> "passed" in res
             True
         """
+        prefix = [python_bin] if isinstance(python_bin, str) else list(python_bin)
+        label = interpreter_label or prefix[0]
+        source = interpreter_source or INTERPRETER_SERVER_FALLBACK
         chunk_id, files = chunk
         start_time = time.time()
-        cmd = [python_bin, "-m", "pytest"] + files + ["-q", "--tb=short"]
+        cmd = [*prefix, "-m", "pytest"] + files + ["-q", "--tb=short"]
 
         env = os.environ.copy()
         env["JEV_USE_HERMES"] = "false"
@@ -263,6 +369,7 @@ class PytestChunkRunner:
             passed_count, failed_count = cls._parse_pytest_output(output)
 
             failure_details = []
+            missing_module: Optional[str] = None
             if not passed:
                 # TICKET-SGA-12 item 1: recorte unificado com a bridge nativa —
                 # nome do teste real + asserção + anexo bruto (sem depender de
@@ -271,6 +378,12 @@ class PytestChunkRunner:
                     MultiStackRunner,
                 )
                 failure_details = MultiStackRunner._failure_details_for(output, "pytest")
+                # TICKET-SGA-13 item 5: falha de importação só é ambiente quando o
+                # interpretador é o fallback do servidor (sem venv do projeto).
+                missing_module = cls._detect_environment_import_error(output)
+                failure_details.append(
+                    f"Interpretador usado: {label} (source: {source})"
+                )
 
             return {
                 "chunk_id": chunk_id,
@@ -281,6 +394,11 @@ class PytestChunkRunner:
                 "failure_details": failure_details,
                 "file_count": len(files),
                 "evidence": bool(passed_count or failed_count),
+                "interpreter_used": label,
+                "interpreter_source": source,
+                "environment_import_error": (
+                    missing_module if source == INTERPRETER_SERVER_FALLBACK else None
+                ),
                 "verdict_state": (
                     "VERIFIED_PASS" if passed and (passed_count or failed_count)
                     else "VERIFIED_FAIL" if (passed_count or failed_count)
@@ -298,6 +416,9 @@ class PytestChunkRunner:
                 "failure_details": [f"Timeout de {timeout_per_chunk}s excedido durante execução do chunk."],
                 "file_count": len(files),
                 "evidence": False,
+                "interpreter_used": label,
+                "interpreter_source": source,
+                "environment_import_error": None,
                 "verdict_state": "INCONCLUSIVE",
             }
 
@@ -320,10 +441,7 @@ class PytestChunkRunner:
             >>> isinstance(res, dict) and "pytest_success" in res
             True
         """
-        python_bin = sys.executable
-        venv_python = Path(workspace_path) / ".venv" / "bin" / "python"
-        if venv_python.exists():
-            python_bin = str(venv_python)
+        python_prefix, interpreter_label, interpreter_source = cls.resolve_interpreter(workspace_path)
 
         chunks = cls.discover_and_partition_tests(workspace_path, audit_mode=audit_mode)
         if not chunks:
@@ -331,6 +449,8 @@ class PytestChunkRunner:
                 "pytest_success": False,
                 "total_chunks": 0,
                 "chunks": [],
+                "interpreter_used": interpreter_label,
+                "interpreter_source": interpreter_source,
                 "message": (
                     "Nenhum teste Python real ('test_*.py'/'*_test.py') foi localizado no workspace. "
                     "Para stacks não-Python a descoberta é feita pelo runner da linguagem "
@@ -359,13 +479,23 @@ class PytestChunkRunner:
                         "execution_time_seconds": 0.0,
                         "failure_details": [f"Orçamento de tempo global ({max_total_timeout}s) excedido."],
                         "file_count": len(chunk[1]),
+                        "interpreter_used": interpreter_label,
+                        "interpreter_source": interpreter_source,
+                        "environment_import_error": None,
                     })
                     break
                 actual_timeout = min(timeout_per_chunk, max(3, int(remaining)))
             else:
                 actual_timeout = timeout_per_chunk
 
-            res = cls._execute_single_chunk(chunk, workspace_path, python_bin, actual_timeout)
+            res = cls._execute_single_chunk(
+                chunk,
+                workspace_path,
+                python_prefix,
+                actual_timeout,
+                interpreter_source=interpreter_source,
+                interpreter_label=interpreter_label,
+            )
             chunk_results.append(res)
             if not res["passed"]:
                 overall_success = False
@@ -376,6 +506,8 @@ class PytestChunkRunner:
             "pytest_success": overall_success,
             "total_chunks": len(chunks),
             "chunks": chunk_results,
+            "interpreter_used": interpreter_label,
+            "interpreter_source": interpreter_source,
             "message": "Todos os chunks de teste passaram com sucesso." if overall_success else "Falha detectada em um ou mais chunks de teste.",
         }
 

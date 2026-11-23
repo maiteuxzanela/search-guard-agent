@@ -54,7 +54,10 @@ from agent_quality_guard.memory.needle_defect_screener import (
 from agent_quality_guard.memory.qmd_search import QmdHybridSearchEngine
 from agent_quality_guard.memory.needle_ast_guard import NeedleASTGuard
 from agent_quality_guard.orchestrator.pytest_chunk_runner import PytestChunkRunner
-from agent_quality_guard.orchestrator.multi_stack_runner import MultiStackRunner
+from agent_quality_guard.orchestrator.multi_stack_runner import (
+    GRADLE_RUNNER_TICKET,
+    MultiStackRunner,
+)
 
 logger = logging.getLogger("agent_quality_guard.mcp")
 
@@ -1094,7 +1097,17 @@ async def _quality_guard_core(
         ).model_dump()
 
     target_path = Path(target_workspace)
-    stack = MultiStackRunner.detect_stack(target_path)
+    # TICKET-SGA-13: detecção multi-projeto determinística. ``stack`` preserva o
+    # valor histórico (dispatch/compatibilidade); as demais capabilities são
+    # apenas declaradas no payload.
+    detection = MultiStackRunner.detect_capabilities(target_path)
+    stack = str(detection.get("stack") or "UNKNOWN")
+    detection_fields: Dict[str, Any] = {
+        "detected_stacks": list(detection.get("detected_stacks") or []),
+        "detected_projects": list(detection.get("detected_projects") or []),
+        "detection_probed_manifests": list(detection.get("probed_manifests") or []),
+        "detection_scanned_dirs": list(detection.get("scanned_dirs") or []),
+    }
     tmp_dir = Path(tempfile.gettempdir()) / "needle_tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1414,7 +1427,27 @@ async def _quality_guard_core(
     if not stack.startswith("PYTHON"):
         # Stack sem runner mapeado: NUNCA exigir 'tests/test_*.py' de repositório
         # não-Python. Veredito honesto: inconclusivo, passed=False.
-        reason = f"stack '{stack}' sem runner de testes mapeado; nenhuma camada executada"
+        detected_stacks = detection_fields["detected_stacks"]
+        probed = detection_fields["detection_probed_manifests"]
+        scanned = detection_fields["detection_scanned_dirs"]
+        gradle_declared = "ANDROID_GRADLE" in detected_stacks
+        missing_hint = (
+            "Nenhum runner determinístico mapeado. Para destravar: (1) inclua uma suíte de "
+            "testes real do projeto (pytest em tests/, ou script de teste Node/Bun, cargo test, "
+            "go test, dart test) na raiz do workspace apontado; (2) em repositórios multi-stack, "
+            "aponte `workspace` para o subprojeto que possui suíte própria."
+        )
+        if gradle_declared:
+            missing_hint += (
+                f" Capability ANDROID_GRADLE detectada, mas o runner Gradle/Kotlin pertence ao "
+                f"{GRADLE_RUNNER_TICKET} (Fase B) e NÃO é executável nesta fase."
+            )
+        reason = (
+            f"stack '{stack}' sem runner de testes mapeado; nenhuma camada executada. "
+            f"Capabilities detectadas: {', '.join(detected_stacks) or 'nenhuma'}. "
+            f"Manifestos procurados: {', '.join(probed)}. "
+            f"Diretórios varridos: {', '.join(scanned)}. {missing_hint}"
+        )
         coverage = _layer_coverage(
             [],
             statuses={layer: "not_applicable" for layer in _ALL_LAYERS},
@@ -1438,9 +1471,13 @@ async def _quality_guard_core(
             inconclusive_reasons=[reason],
             pedido_audit=pedido or None,
             resultado_audit=resultado or None,
+            **detection_fields,
             **coverage,
             message=(
                 f"🚨 [Stack {stack} INCONCLUSIVE] Nenhum runner determinístico mapeado. "
+                f"Capabilities detectadas: {', '.join(detected_stacks) or 'nenhuma'}. "
+                f"Manifestos procurados: {', '.join(probed)}. "
+                f"Diretórios varridos: {', '.join(scanned)}. {missing_hint} "
                 "Nenhum teste coletado/executado — a entrega não pode ser aprovada sem "
                 "evidência real executada. "
                 + _fail_fast_notice(coverage["layers_skipped"])
@@ -1477,6 +1514,31 @@ async def _quality_guard_core(
     )
     if not pytest_success or not chunks_evidence:
         pytest_success = False
+
+    # TICKET-SGA-13 item 5: interpretador resolvido + possível falha de ambiente.
+    interpreter_used = pytest_out.get("interpreter_used")
+    interpreter_source = pytest_out.get("interpreter_source")
+    environment_import_error = next(
+        (
+            str(c.get("environment_import_error"))
+            for c in raw_chunks
+            if c.get("environment_import_error")
+        ),
+        None,
+    )
+    interpreter_fields: Dict[str, Any] = {
+        **detection_fields,
+        "interpreter_used": interpreter_used,
+        "interpreter_source": interpreter_source,
+    }
+    environment_reason: Optional[str] = None
+    if interpreter_source == "server_fallback" and environment_import_error:
+        environment_reason = (
+            f"ambiente não reproduzível: módulo '{environment_import_error}' não encontrado no "
+            f"interpretador '{interpreter_used}' (source=server_fallback). Resolva criando o "
+            ".venv do workspace/projeto ou declarando uv.lock/poetry.lock/Pipfile — ausência de "
+            "dependência no interpretador do servidor NÃO é defeito de mérito da entrega."
+        )
 
     pytest_chunks_typed = []
     for c in raw_chunks:
@@ -1521,6 +1583,7 @@ async def _quality_guard_core(
                 inconclusive_reasons=[no_tests_reason],
                 pedido_audit=pedido or None,
                 resultado_audit=resultado or None,
+                **interpreter_fields,
                 **coverage,
                 message=(
                     "🚨 [Pytest Fail-Fast: TESTES OBRIGATÓRIOS NÃO ENCONTRADOS]\n"
@@ -1545,16 +1608,36 @@ async def _quality_guard_core(
         failed_evidence = bool(pytest_chunks_typed) and any(
             bool(c.total_passed or c.total_failed) for c in pytest_chunks_typed
         )
+        # TICKET-SGA-13 item 5 (honestidade): falha de importação sob o
+        # interpretador de fallback do servidor é INCONCLUSIVE por ambiente,
+        # nunca VERIFIED_FAIL. Interpretador resolvido do projeto mantém o
+        # ImportError como defeito real.
         verdict_state = (
-            VerdictState.VERIFIED_FAIL.value if chunks_evidence
+            VerdictState.INCONCLUSIVE.value if environment_reason
+            else VerdictState.VERIFIED_FAIL.value if chunks_evidence
             else VerdictState.INCONCLUSIVE.value
         )
         reason = "fail-fast: layer0_tests falhou ou não comprovou evidência executada"
         coverage = _layer_coverage(
             [LAYER_TESTS],
-            statuses={LAYER_TESTS: "failed" if chunks_evidence else "inconclusive"},
+            statuses={LAYER_TESTS: "failed" if chunks_evidence and not environment_reason else "inconclusive"},
             skip_reasons={layer: reason for layer in _ALL_LAYERS if layer != LAYER_TESTS},
         )
+        if environment_reason:
+            fail_message = (
+                "🚨 [Pytest INCONCLUSIVE: AMBIENTE NÃO REPRODUZÍVEL] "
+                f"{environment_reason} "
+                f"Interpretador usado: {interpreter_used} (source={interpreter_source}). "
+                "A entrega NÃO foi reprovada por mérito — resolva o ambiente e reenvie. "
+                + _fail_fast_notice(coverage["layers_skipped"])
+            )
+        else:
+            fail_message = (
+                "🚨 [Pytest Fail-Fast] Suíte de testes reais falhou em um ou mais chunks. "
+                f"verdict_state={verdict_state}. Resolva as falhas antes de prosseguir. "
+                f"Interpretador usado: {interpreter_used} (source={interpreter_source}). "
+                + _fail_fast_notice(coverage["layers_skipped"])
+            )
         return AgentQualityGuardResponse(
             passed=False,
             status="REJECTED",
@@ -1570,17 +1653,14 @@ async def _quality_guard_core(
             verdict_state=verdict_state,
             evidence_executed=failed_evidence,
             inconclusive_reasons=(
-                [pytest_out.get("message", "suíte de testes não aprovada")]
+                [environment_reason or pytest_out.get("message", "suíte de testes não aprovada")]
                 if verdict_state == VerdictState.INCONCLUSIVE.value else []
             ),
             pedido_audit=pedido or None,
             resultado_audit=resultado or None,
+            **interpreter_fields,
             **coverage,
-            message=(
-                "🚨 [Pytest Fail-Fast] Suíte de testes reais falhou em um ou mais chunks. "
-                f"verdict_state={verdict_state}. Resolva as falhas antes de prosseguir. "
-                + _fail_fast_notice(coverage["layers_skipped"])
-            )
+            message=fail_message,
         ).model_dump()
 
     if not pytest_success and python_static_failure is None:
@@ -1591,11 +1671,12 @@ async def _quality_guard_core(
         )
         python_static_failure = {
             "verdict_state": (
-                VerdictState.VERIFIED_FAIL.value if chunks_evidence
+                VerdictState.INCONCLUSIVE.value if environment_reason
+                else VerdictState.VERIFIED_FAIL.value if chunks_evidence
                 else VerdictState.INCONCLUSIVE.value
             ),
             "evidence": failed_evidence,
-            "summary": "suíte de testes reais não aprovada",
+            "summary": environment_reason or "suíte de testes reais não aprovada",
         }
 
     # ── Etapa 1: NeedleASTGuard (Camada 1: Bloqueios de Segurança/Integridade) ──
@@ -1659,6 +1740,7 @@ async def _quality_guard_core(
             evidence_executed=True,
             pedido_audit=pedido or None,
             resultado_audit=resultado or None,
+            **interpreter_fields,
             **coverage,
             message=(
                 f"🚨 [Needle 3 AST Guardrail] {len(blocking_violations)} violação(ões) de "
@@ -1807,6 +1889,7 @@ async def _quality_guard_core(
             inconclusive_reasons=inconclusive_reasons,
             pedido_audit=pedido or None,
             resultado_audit=resultado or None,
+            **interpreter_fields,
             layer1_toolchain_diagnostics=layer1_toolchain_diagnostics,
             toolchain_status=toolchain_status,
             layer2_meta_rule_violations=layer2_meta_rule_violations,
@@ -1839,6 +1922,7 @@ async def _quality_guard_core(
             evidence_executed=True,
             pedido_audit=pedido or None,
             resultado_audit=resultado or None,
+            **interpreter_fields,
             layer1_toolchain_diagnostics=layer1_toolchain_diagnostics,
             toolchain_status=toolchain_status,
             layer2_meta_rule_violations=layer2_meta_rule_violations,
@@ -1869,6 +1953,7 @@ async def _quality_guard_core(
             inconclusive_reasons=inconclusive_reasons,
             pedido_audit=pedido or None,
             resultado_audit=resultado or None,
+            **interpreter_fields,
             layer1_toolchain_diagnostics=layer1_toolchain_diagnostics,
             toolchain_status=toolchain_status,
             layer2_meta_rule_violations=layer2_meta_rule_violations,
@@ -1908,6 +1993,7 @@ async def _quality_guard_core(
             inconclusive_reasons=inconclusive_reasons,
             pedido_audit=pedido or None,
             resultado_audit=resultado or None,
+            **interpreter_fields,
             layer1_toolchain_diagnostics=layer1_toolchain_diagnostics,
             toolchain_status=toolchain_status,
             layer2_meta_rule_violations=layer2_meta_rule_violations,
@@ -1958,6 +2044,7 @@ async def _quality_guard_core(
         evidence_executed=True,
         pedido_audit=pedido or None,
         resultado_audit=resultado or None,
+        **interpreter_fields,
         layer1_toolchain_diagnostics=layer1_toolchain_diagnostics,
         toolchain_status=toolchain_status,
         layer2_meta_rule_violations=layer2_meta_rule_violations,
