@@ -410,6 +410,40 @@ restarting the MCP server. Its patterns are **summed** with the universal
 builtins and any per-call `exclude_patterns` — they never remove or override
 those.
 
+### Global ignore (user-level)
+
+A single ignore file can apply to **every** workspace, so each repository no
+longer needs its own `.cirurgicignore` for purely personal rules (caches,
+scratch dirs, secrets stored outside the repo). The path is resolved on every
+merge, never at import time:
+
+1. `CIRURGIC_GLOBAL_IGNORE` — absolute path, when set (non-empty);
+2. `$XDG_CONFIG_HOME/search-guard/ignore` — when `XDG_CONFIG_HOME` is set;
+3. `~/.config/search-guard/ignore` — the default.
+
+The file is read only if it exists; syntax and pattern semantics are the same
+as `.cirurgicignore` (negation `!` is not supported). An absent, unreadable,
+empty or comment-only file is an empty layer — never an error and never
+over-exclusion.
+
+- **On by default** when the file exists. This is deliberate: requiring an
+  environment variable per service would recreate the per-repository
+  configuration this layer removes.
+- **Emergency off switch:** set `CIRURGIC_USE_GLOBAL_IGNORE=0` (also
+  `false`, `off`, `no`). The variable is read on every merge.
+- **Additive:** patterns are summed with the builtins, `.cirurgicignore` and
+  per-call `exclude_patterns`; they never remove or override those.
+- **Hermetic environments:** the default path follows the `HOME`/`XDG`
+  in effect, so under a hermetic `HOME` the file is simply not found and the
+  layer is absent. Only an explicit `CIRURGIC_GLOBAL_IGNORE` crosses into a
+  hermetic child — the host user's real config is never injected.
+- This layer is separate from `.gitignore` (below): no git listing and no
+  subprocess are involved.
+
+Layer precedence (additive, later layers only add exclusions):
+`builtins` → `workspace_ignore` (`.cirurgicignore`) → `global_ignore` →
+`explicit_patterns` → `gitignore`.
+
 ### `.gitignore` (workspace-level, AST route)
 
 When the workspace is a real git worktree, the AST route also honors the

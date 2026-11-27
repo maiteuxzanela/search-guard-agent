@@ -48,6 +48,15 @@ def _write(path: Path, content: str) -> Path:
     return path
 
 
+@pytest.fixture(autouse=True)
+def _isolate_global_ignore(monkeypatch: pytest.MonkeyPatch, tmp_path_factory):
+    """A camada global do usuário (TICKET-SGA-16c) não pode vazar para a suíte."""
+    absent = tmp_path_factory.mktemp("no_global_ignore") / "ignore"
+    monkeypatch.setenv("CIRURGIC_GLOBAL_IGNORE", str(absent))
+    monkeypatch.setenv("CIRURGIC_USE_GLOBAL_IGNORE", "1")
+    return absent
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Saneamento de heurísticas locais: .cirurgicignore + exclude_patterns
 # ─────────────────────────────────────────────────────────────────────────────
@@ -76,6 +85,21 @@ def test_merge_exclude_patterns_dedupes_explicit_then_file(tmp_path: Path):
     _write(tmp_path / ".cirurgicignore", "screenshots\nlegacy/\n")
     merged = merge_exclude_patterns(["legacy/", "vendor"], tmp_path)
     assert merged == ["legacy/", "vendor", "screenshots"]
+
+
+def test_merge_exclude_patterns_appends_global_layer_last(
+    tmp_path: Path, monkeypatch
+):
+    """TICKET-SGA-16c: global entra após workspace, com dedup preservado."""
+    _write(tmp_path / ".cirurgicignore", "screenshots\nlegacy/\n")
+    global_file = _write(
+        tmp_path / "global-ignore", "legacy/\nscratch\nscreenshots\n"
+    )
+    monkeypatch.setenv("CIRURGIC_GLOBAL_IGNORE", str(global_file))
+    monkeypatch.delenv("CIRURGIC_USE_GLOBAL_IGNORE", raising=False)
+
+    merged = merge_exclude_patterns(["scratch"], tmp_path)
+    assert merged == ["scratch", "screenshots", "legacy/"]
 
 
 def test_path_is_excluded_semantics():

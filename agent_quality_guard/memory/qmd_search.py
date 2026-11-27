@@ -519,8 +519,9 @@ class QmdHybridSearchEngine:
         a rota léxica degrada para vazio e a rota AST segue viva (fallback
         assimétrico), nunca derrubando a requisição.
 
-        ``exclude_patterns`` (já mesclados com o ``.cirurgicignore`` da raiz)
-        e ``max_depth`` (None = ilimitado) valem para as duas rotas léxicas:
+        ``exclude_patterns`` (já mesclados com o ``.cirurgicignore`` da raiz e
+        com o ignore global do usuário) e ``max_depth`` (None = ilimitado)
+        valem para as duas rotas léxicas:
         nomes puros de exclusão são empurrados ao ripgrep como negations de
         glob, e o filtro determinístico em Python cobre padrões ancorados e o
         corte de profundidade com a mesma semântica da rota AST.
@@ -759,9 +760,10 @@ class QmdHybridSearchEngine:
           diretórios em ``depth`` níveis abaixo de cada alvo de escopo e sobrepõe
           ``relational_depth`` do Needle 3 quando enviado — clientes que já
           enviam ``depth`` permanecem 100% retrocompatíveis.
-        * ``exclude_patterns`` soma exclusões pontuais às universais padrão e ao
-          ``.cirurgicignore`` da raiz do workspace (se existir), aplicadas de
-          forma idêntica nas rotas léxica (ripgrep/grep) e AST (walk).
+        * ``exclude_patterns`` soma exclusões pontuais às universais padrão, ao
+          ``.cirurgicignore`` da raiz do workspace e ao ignore global do usuário
+          (se existir), aplicadas de forma idêntica nas rotas léxica
+          (ripgrep/grep) e AST (walk).
         * TICKET-SGA-16b — a lane AST recebe ``Needle3Query.timeout_s`` com o
           tempo restante real da cota global, calculado quando a lane é criada.
           O motor corta o walk por conta própria e sinaliza ``walk_deadline``;

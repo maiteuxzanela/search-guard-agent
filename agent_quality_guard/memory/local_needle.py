@@ -384,9 +384,23 @@ GITIGNORE_EXCLUDE_FILE = ".gitignore"
 GITIGNORE_PROBE_TIMEOUT_S = 10.0
 GITIGNORE_LIST_TIMEOUT_S = 15.0
 
+# TICKET-SGA-16c — Camada de ignore GLOBAL do usuário (vale para qualquer
+# workspace, sem arquivo por repositório). Resolvida a cada merge, nunca em
+# tempo de import, para que HOME/XDG vigentes (inclusive hermético) valham:
+#   CIRURGIC_GLOBAL_IGNORE (caminho absoluto) > $XDG_CONFIG_HOME/search-guard/
+#   ignore > ~/.config/search-guard/ignore.
+# Ligada por padrão quando o arquivo existe; o desligamento é emergencial via
+# CIRURGIC_USE_GLOBAL_IGNORE=0 (também false/off/no). Mesmo normalizador do
+# `.cirurgicignore` (sem negação). Arquivo ausente/ilegível = camada vazia.
+GLOBAL_IGNORE_ENV = "CIRURGIC_GLOBAL_IGNORE"
+GLOBAL_IGNORE_DISABLE_ENV = "CIRURGIC_USE_GLOBAL_IGNORE"
+GLOBAL_IGNORE_CONFIG_SUBDIR = ("search-guard",)
+GLOBAL_IGNORE_FILENAME = "ignore"
+
 # Nomes canônicos das camadas de exclusão de candidatos (ordem estável).
 LAYER_BUILTINS = "builtins"
 LAYER_WORKSPACE_IGNORE = "workspace_ignore"
+LAYER_GLOBAL_IGNORE = "global_ignore"
 LAYER_EXPLICIT_PATTERNS = "explicit_patterns"
 LAYER_GITIGNORE = "gitignore"
 
@@ -442,12 +456,59 @@ def load_cirurgicignore(workspace_root: Path) -> List[str]:
     descartados. A ausência do arquivo é o caso canônico (retorna lista vazia).
     """
     ignore_file = Path(workspace_root) / CIRURGICIGNORE_FILENAME
+    return _read_ignore_file(ignore_file, "cirurgicignore")
+
+
+def global_ignore_layer_enabled() -> bool:
+    """Gate da camada de ignore global (lido a cada merge).
+
+    Ligada por padrão. ``CIRURGIC_USE_GLOBAL_IGNORE`` com valor
+    ``0``/``false``/``off``/``no`` desliga a camada; os demais valores (ou
+    ausência) mantêm o comportamento padrão.
+    """
+    raw = os.environ.get(GLOBAL_IGNORE_DISABLE_ENV)
+    if raw is None:
+        return True
+    return raw.strip().lower() not in {"0", "false", "off", "no"}
+
+
+def global_ignore_path() -> Path:
+    """Resolve o caminho do arquivo de ignore global do usuário (sem I/O).
+
+    Ordem: ``CIRURGIC_GLOBAL_IGNORE`` (absoluto, se definido e não vazio);
+    senão ``$XDG_CONFIG_HOME/search-guard/ignore``; senão
+    ``~/.config/search-guard/ignore``. É resolvido a cada chamada — nunca em
+    tempo de import — para que o HOME/XDG vigente valha, inclusive sob
+    ambiente hermético (nenhum caminho absoluto de ``/home`` é fixado).
+    """
+    override = os.environ.get(GLOBAL_IGNORE_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base.joinpath(*GLOBAL_IGNORE_CONFIG_SUBDIR) / GLOBAL_IGNORE_FILENAME
+
+
+def load_global_ignore() -> List[str]:
+    """Padrões do arquivo de ignore global do usuário (lista vazia se ausente).
+
+    Arquivo ausente, ilegível ou camada desligada resultam em lista vazia:
+    nunca erro, nunca over-exclusão. Usa o mesmo normalizador restrito do
+    ``.cirurgicignore`` (sem negação `!`).
+    """
+    if not global_ignore_layer_enabled():
+        return []
+    return _read_ignore_file(global_ignore_path(), "global ignore")
+
+
+def _read_ignore_file(ignore_file: Path, label: str) -> List[str]:
+    """Lê e normaliza um arquivo de exclusões (ausente/ilegível => vazio)."""
     try:
         text = ignore_file.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return []
     except OSError as read_err:
-        logger.debug("cirurgicignore: ilegível (%s) — seguindo sem extras", read_err)
+        logger.debug("%s: ilegível (%s) — seguindo sem extras", label, read_err)
         return []
     patterns: List[str] = []
     for line in text.splitlines():
@@ -461,14 +522,16 @@ def merge_exclude_patterns(
     explicit: Optional[Sequence[str]],
     workspace_root: Path,
 ) -> List[str]:
-    """Mescla ``exclude_patterns`` explícitos com o ``.cirurgicignore`` do workspace.
+    """Mescla exclusões explícitas, do workspace e do usuário.
 
-    A ordem é estável (explícitos primeiro, depois o arquivo) e duplicatas são
+    A ordem é estável (explícitos do chamador, ``.cirurgicignore`` do
+    workspace e, por último, o ignore global do usuário) e duplicatas são
     removidas — o resultado é a fonte única de exclusões adicionais aplicada às
-    rotas léxica (ripgrep/grep) e AST (walk do Needle).
+    rotas léxica (ripgrep/grep) e AST (walk do Needle). A camada global
+    (TICKET-SGA-16c) é aditiva e nunca remove builtins nem as demais camadas.
     """
     merged: List[str] = []
-    for source in (explicit, load_cirurgicignore(workspace_root)):
+    for source in (explicit, load_cirurgicignore(workspace_root), load_global_ignore()):
         if not source:
             continue
         for item in source:
@@ -555,21 +618,29 @@ def exclusion_layer_names(
     *,
     gitignore_applied: bool,
     workspace_ignore_applied: bool = False,
+    global_ignore_applied: bool = False,
     explicit_patterns_applied: bool = False,
 ) -> Tuple[str, ...]:
     """Nomes das camadas aditivas de exclusão aplicadas (função pura, sem I/O).
 
-    Ordem estável: ``builtins`` sempre presente; depois ``workspace_ignore`` e
-    ``explicit_patterns`` quando há padrões efetivos; ``gitignore`` apenas
-    quando a camada foi de fato aplicada nesta descoberta de candidatos.
+    Ordem estável: ``builtins`` sempre presente; depois ``workspace_ignore``,
+    ``global_ignore`` e ``explicit_patterns`` quando há padrões efetivos;
+    ``gitignore`` apenas quando a camada foi de fato aplicada nesta descoberta
+    de candidatos.
 
     Exemplo:
-        >>> exclusion_layer_names(gitignore_applied=True, workspace_ignore_applied=True)
-        ('builtins', 'workspace_ignore', 'gitignore')
+        >>> exclusion_layer_names(
+        ...     gitignore_applied=False,
+        ...     workspace_ignore_applied=True,
+        ...     global_ignore_applied=True,
+        ... )
+        ('builtins', 'workspace_ignore', 'global_ignore')
     """
     layers: List[str] = [LAYER_BUILTINS]
     if workspace_ignore_applied:
         layers.append(LAYER_WORKSPACE_IGNORE)
+    if global_ignore_applied:
+        layers.append(LAYER_GLOBAL_IGNORE)
     if explicit_patterns_applied:
         layers.append(LAYER_EXPLICIT_PATTERNS)
     if gitignore_applied:
@@ -1522,9 +1593,10 @@ class LocalNeedleEngine:
         qualquer documento/JSON entre no corte. Artefatos derivados
         universais (bundles, source maps) são descartados.
 
-        Exclusões adicionais (TICKET-SGA-05): ``exclude_patterns`` (explícitos
-        do chamador) somados ao ``.cirurgicignore`` da raiz do workspace — é
-        por aí que regras particulares de ambiente entram, sem hardcoding.
+        Exclusões adicionais (TICKET-SGA-05/16c): ``exclude_patterns``
+        (explícitos do chamador) somados ao ``.cirurgicignore`` da raiz do
+        workspace e ao ignore global do usuário — é por aí que regras
+        particulares de ambiente entram, sem hardcoding.
         ``max_depth`` (None = ilimitado) corta a árvore de diretórios em
         ``max_depth`` níveis abaixo de cada alvo de escopo.
 
@@ -1579,8 +1651,9 @@ class LocalNeedleEngine:
 
         ignored_dirs = UNIVERSAL_EXCLUDED_DIRS
         extra_patterns = merge_exclude_patterns(exclude_patterns, self.workspace_root)
-        # Flags das camadas aditivas (TICKET-SGA-16a).
+        # Flags das camadas aditivas (TICKET-SGA-16a/16c).
         workspace_patterns = load_cirurgicignore(self.workspace_root)
+        global_patterns = load_global_ignore()
         explicit_normalized: List[str] = []
         for item in exclude_patterns or ():
             normalized = normalize_ignore_pattern(str(item))
@@ -1608,6 +1681,7 @@ class LocalNeedleEngine:
         self.last_exclusion_layers = exclusion_layer_names(
             gitignore_applied=gitignore_index is not None,
             workspace_ignore_applied=bool(workspace_patterns),
+            global_ignore_applied=bool(global_patterns),
             explicit_patterns_applied=bool(explicit_normalized),
         )
 
@@ -1736,10 +1810,10 @@ class LocalNeedleEngine:
         """Nomes das camadas aditivas aplicadas na última descoberta de candidatos.
 
         Função pura sobre o estado registrado (sem I/O): ``builtins`` sempre;
-        ``workspace_ignore``/``explicit_patterns`` quando havia padrões
-        efetivos; ``gitignore`` quando a listagem do git foi aplicada. Serve
-        para diagnóstico e para publicação a jusante sem alterar o contrato
-        MCP (TICKET-SGA-16a).
+        ``workspace_ignore``/``global_ignore``/``explicit_patterns`` quando
+        havia padrões efetivos; ``gitignore`` quando a listagem do git foi
+        aplicada. Serve para diagnóstico e para publicação a jusante sem
+        alterar o contrato MCP (TICKET-SGA-16a/16c).
         """
         return tuple(self.last_exclusion_layers)
 
