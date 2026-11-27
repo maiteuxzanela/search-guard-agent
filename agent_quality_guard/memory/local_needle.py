@@ -390,6 +390,20 @@ LAYER_WORKSPACE_IGNORE = "workspace_ignore"
 LAYER_EXPLICIT_PATTERNS = "explicit_patterns"
 LAYER_GITIGNORE = "gitignore"
 
+# TICKET-SGA-16b — deadline interno do walk de candidatos (rota AST).
+# O timeout externo (asyncio.wait_for) só cancela o await; a thread do walk
+# seguiria varrendo a árvore depois da resposta. O deadline ABSOLUTO e
+# monotônico interrompe a coleta, preserva o que já entrou nas filas e marca
+# a lane ``walk_deadline`` como degradada.
+WALK_DEADLINE_LANE = "walk_deadline"
+# Amostragem barata do relógio: no máximo uma leitura por diretório e uma a
+# cada N candidatos considerados (nunca por arquivo). N fica na faixa 32..128.
+WALK_DEADLINE_CHECK_EVERY = 64
+WALK_DEADLINE_WARNING = (
+    "candidate walk stopped at the request deadline; results are partial — "
+    "narrow `scope` or raise timeout_s for full recall."
+)
+
 
 def has_glob_chars(pattern: str) -> bool:
     """True quando o padrão contém curingas (`*`, `?` ou `[`)."""
@@ -563,6 +577,40 @@ def exclusion_layer_names(
     return tuple(layers)
 
 
+def _deadline_remaining(deadline: Optional[float]) -> float:
+    """Segundos restantes até o deadline (``+inf`` quando não há deadline)."""
+    if deadline is None:
+        return math.inf
+    return deadline - time.perf_counter()
+
+
+def deadline_from_timeout(timeout_s: Any) -> Optional[float]:
+    """Converte orçamento relativo (segundos) em deadline absoluto monotônico.
+
+    Apenas número finito > 0 gera deadline (``bool`` não conta). ``None``,
+    zero, negativo, NaN/inf ou texto retornam ``None`` — sem deadline, o walk
+    mantém o comportamento legado. O campo ``timeout_s`` pertence à query
+    (TICKET-SGA-16b, do Túlio) e é lido por ``getattr`` em ``_search_blocking``;
+    este módulo não o declara.
+    """
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+        return None
+    seconds = float(timeout_s)
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return time.perf_counter() + seconds
+
+
+def _bounded_timeout(base: float, deadline: Optional[float]) -> Optional[float]:
+    """Timeout de subprocesso limitado ao tempo restante (None = já vencido)."""
+    remaining = _deadline_remaining(deadline)
+    if math.isinf(remaining):
+        return base
+    if remaining <= 0:
+        return None
+    return min(base, remaining)
+
+
 class GitIgnoreIndex:
     """Caminhos ignorados pelo git, relativos à raiz do workspace.
 
@@ -602,7 +650,10 @@ class GitIgnoreIndex:
         return False
 
 
-def load_gitignore_index(workspace_root: Path) -> Optional[GitIgnoreIndex]:
+def load_gitignore_index(
+    workspace_root: Path,
+    deadline: Optional[float] = None,
+) -> Optional[GitIgnoreIndex]:
     """Índice dos caminhos ignorados pelo `.gitignore` do workspace via git.
 
     Delega a semântica ao próprio binário ``git`` (negação ``!``, ancoragem,
@@ -614,21 +665,28 @@ def load_gitignore_index(workspace_root: Path) -> Optional[GitIgnoreIndex]:
     ``.git/info/exclude`` nem o excludes file global, que ficam fora do escopo
     desta camada (TICKET-SGA-16c).
 
+    TICKET-SGA-16b: ``deadline`` (monotônico absoluto) limita o probe e a
+    listagem ao tempo restante; vencido, retorna ``None`` antes de gastar
+    qualquer processo. A camada nunca estoura o prazo do walk.
+
     Retorna ``None`` — camada não aplicada — quando não é possível aplicar com
     segurança: ``CIRURGIC_USE_GITIGNORE=0``, git ausente, workspace fora de
-    repositório, estouro de cota ou erro do git. Nesses casos a busca segue
-    com as demais camadas, nunca over-excluindo por heurística própria.
+    repositório, estouro de cota/deadline ou erro do git. Nesses casos a busca
+    segue com as demais camadas, nunca over-excluindo por heurística própria.
     """
     if not gitignore_layer_enabled():
         return None
     root = Path(workspace_root)
+    probe_timeout = _bounded_timeout(GITIGNORE_PROBE_TIMEOUT_S, deadline)
+    if probe_timeout is None:
+        return None
     probe_cmd = ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"]
     try:
         probe = subprocess.run(
             probe_cmd,
             capture_output=True,
             text=True,
-            timeout=GITIGNORE_PROBE_TIMEOUT_S,
+            timeout=probe_timeout,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as probe_err:
@@ -638,6 +696,9 @@ def load_gitignore_index(workspace_root: Path) -> Optional[GitIgnoreIndex]:
         logger.debug("gitignore: workspace fora de repositório git — camada não aplicada")
         return None
 
+    list_timeout = _bounded_timeout(GITIGNORE_LIST_TIMEOUT_S, deadline)
+    if list_timeout is None:
+        return None
     list_cmd = [
         "git",
         "-C",
@@ -653,7 +714,7 @@ def load_gitignore_index(workspace_root: Path) -> Optional[GitIgnoreIndex]:
         listing = subprocess.run(
             list_cmd,
             capture_output=True,
-            timeout=GITIGNORE_LIST_TIMEOUT_S,
+            timeout=list_timeout,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as list_err:
@@ -783,6 +844,10 @@ class LocalNeedleEngine:
         self.last_exclusion_layers: Tuple[str, ...] = exclusion_layer_names(
             gitignore_applied=False
         )
+        # TICKET-SGA-16b — o walk parou no deadline interno (resultado parcial).
+        self.walk_deadline_hit: bool = False
+        # Diagnóstico: diretórios efetivamente enumerados na última descoberta.
+        self.walk_dirs_scanned: int = 0
 
     def _resolve_workspace(self, workspace_root: Optional[str] = None) -> Path:
         """Resolve a raiz do workspace de forma canônica e validada pela sandbox.
@@ -1448,6 +1513,7 @@ class LocalNeedleEngine:
         scope: Optional[List[str]] = None,
         exclude_patterns: Optional[Sequence[str]] = None,
         max_depth: Optional[int] = None,
+        deadline: Optional[float] = None,
     ) -> List[Path]:
         """Localiza arquivos relevantes no escopo do projeto (teto duplo de fila).
 
@@ -1468,10 +1534,32 @@ class LocalNeedleEngine:
         ``CIRURGIC_USE_GITIGNORE=0``; sem git/repositório ela não é aplicada.
         ``scope`` explícito para dentro de subtree ignorado fura apenas essa
         camada — builtins e ``.cirurgicignore`` continuam valendo.
+
+        TICKET-SGA-16b: ``deadline`` é um instante ABSOLUTO e monotônico
+        (``time.perf_counter() + timeout_s``). Vencido, a coleta para e o que
+        já entrou nas filas é devolvido como resultado parcial, com a lane
+        ``walk_deadline`` registrada. O relógio é lido no máximo uma vez por
+        diretório e uma a cada ``WALK_DEADLINE_CHECK_EVERY`` candidatos —
+        nunca por arquivo. ``deadline=None`` preserva o comportamento legado.
         """
         primary: List[Path] = []
         secondary: List[Path] = []
         self.candidates_truncated = False
+        # Diagnóstico de deadline não vaza entre chamadas do mesmo engine.
+        self.walk_deadline_hit = False
+        self.walk_dirs_scanned = 0
+        self.last_degraded_lanes = [
+            lane for lane in self.last_degraded_lanes if lane != WALK_DEADLINE_LANE
+        ]
+        self.last_warnings = [
+            warning for warning in self.last_warnings if warning != WALK_DEADLINE_WARNING
+        ]
+        if deadline is not None and _deadline_remaining(deadline) <= 0:
+            # Orçamento já esgotado: retorno imediato sem tocar o filesystem.
+            self._record_walk_deadline()
+            self.last_exclusion_layers = exclusion_layer_names(gitignore_applied=False)
+            self.candidates_found = 0
+            return []
 
         if scope:
             target_dirs: List[Path] = []
@@ -1510,9 +1598,10 @@ class LocalNeedleEngine:
 
         # Camada .gitignore (TICKET-SGA-16a): só é aplicada quando o git real
         # confirma um worktree. Qualquer falha retorna None e a busca segue com
-        # as demais camadas (fallback que nunca over-exclui).
+        # as demais camadas (fallback que nunca over-exclui). O deadline do
+        # walk (16b) limita probe e listagem ao tempo restante.
         gitignore_index: Optional[GitIgnoreIndex] = (
-            load_gitignore_index(self.workspace_root)
+            load_gitignore_index(self.workspace_root, deadline=deadline)
             if gitignore_layer_enabled()
             else None
         )
@@ -1553,7 +1642,15 @@ class LocalNeedleEngine:
             self.candidates_truncated = True
             return bucket is not primary
 
+        def deadline_reached() -> bool:
+            """Leitura barata do relógio, apenas quando há deadline."""
+            return deadline is not None and _deadline_remaining(deadline) <= 0
+
+        candidates_seen = 0
         for tdir in target_dirs:
+            if deadline_reached():
+                self._record_walk_deadline()
+                break
             if not tdir.exists():
                 continue
             if tdir.is_file():
@@ -1562,6 +1659,12 @@ class LocalNeedleEngine:
                 collect(tdir)
                 continue
             for root, dirs, files in os.walk(tdir):
+                # TICKET-SGA-16b — uma única leitura de relógio por diretório,
+                # antes de podar `dirs` e enfileirar `files`.
+                if deadline_reached():
+                    self._record_walk_deadline()
+                    break
+                self.walk_dirs_scanned += 1
                 try:
                     level = len(Path(root).relative_to(tdir).parts)
                 except ValueError:
@@ -1581,6 +1684,14 @@ class LocalNeedleEngine:
                 for f in sorted(files):
                     if not f.endswith(tuple(ALLOWED_EXTENSIONS)):
                         continue
+                    candidates_seen += 1
+                    # Amostragem por candidato (N em 32..128): nunca por arquivo.
+                    if (
+                        candidates_seen % WALK_DEADLINE_CHECK_EVERY == 0
+                        and deadline_reached()
+                    ):
+                        self._record_walk_deadline()
+                        break
                     if not collect(Path(root) / f):
                         # Quota de código esgotada: docs/dados não podem mais
                         # entrar no corte, então o walk pode parar.
@@ -1593,6 +1704,10 @@ class LocalNeedleEngine:
                         selected = primary[:MAX_CANDIDATE_FILES]
                         self.candidates_found = len(selected)
                         return selected
+                if self.walk_deadline_hit:
+                    break
+            if self.walk_deadline_hit:
+                break
 
         selected = primary[:MAX_CANDIDATE_FILES]
         remaining = MAX_CANDIDATE_FILES - len(selected)
@@ -1603,6 +1718,19 @@ class LocalNeedleEngine:
 
         self.candidates_found = len(selected)
         return selected
+
+    def _record_walk_deadline(self) -> None:
+        """Registra resultado parcial por deadline (lane + aviso, idempotente).
+
+        TICKET-SGA-16b: mantém o que já entrou nas filas, marca a lane
+        ``walk_deadline`` em ``last_degraded_lanes`` e um aviso legível em
+        ``last_warnings``. Nunca descarta candidatos nem inventa exclusão.
+        """
+        self.walk_deadline_hit = True
+        if WALK_DEADLINE_LANE not in self.last_degraded_lanes:
+            self.last_degraded_lanes.append(WALK_DEADLINE_LANE)
+        if WALK_DEADLINE_WARNING not in self.last_warnings:
+            self.last_warnings.append(WALK_DEADLINE_WARNING)
 
     def applied_exclusion_layers(self) -> Tuple[str, ...]:
         """Nomes das camadas aditivas aplicadas na última descoberta de candidatos.
@@ -1650,11 +1778,18 @@ class LocalNeedleEngine:
         substantive = [t for t in raw_query_tokens if t not in STOPWORDS]
         query_tokens = set(substantive or raw_query_tokens)
 
+        # TICKET-SGA-16b — deadline interno do walk. O campo timeout_s é do
+        # schema (Túlio); lido por getattr para não quebrar enquanto ausente.
+        deadline = deadline_from_timeout(getattr(query, "timeout_s", None))
         files = self._find_candidate_files(
             query.scope,
             exclude_patterns=query.exclude_patterns,
             max_depth=query.max_depth,
+            deadline=deadline,
         )
+        if self.walk_deadline_hit:
+            degraded_lanes.append(WALK_DEADLINE_LANE)
+            warnings.append(WALK_DEADLINE_WARNING)
 
         # TICKET-SGA-04 — SymbolIndex cacheado por mtime/size: em workspace
         # estável não há re-parse nem re-tokenização; só a varredura de

@@ -54,6 +54,14 @@ MAX_LITERAL_PREVIEW_CHARS = 1800
 DEFAULT_SEARCH_TIMEOUT_S = 15.0
 DEFAULT_RIPGREP_TIMEOUT_S = 5.0
 
+# TICKET-SGA-16b — uma resposta reporta UMA causa de corte:
+# * `walk_deadline` é emitida pelo motor AST quando o walk é interrompido pelo
+#   orçamento de tempo restante (`Needle3Query.timeout_s`);
+# * `global_timeout` é a cota do wrapper (`asyncio.wait_for` + re-checagem).
+# Se as duas aparecerem, prevalece a causa efetiva do corte (walk_deadline).
+WALK_DEADLINE_LANE = "walk_deadline"
+GLOBAL_TIMEOUT_LANE = "global_timeout"
+
 # Arquivos de código executável são o alvo usual da busca cirúrgica; docs e
 # dados continuam indexados, mas não devem vencer o código que implementa o
 # comportamento consultado.
@@ -201,6 +209,50 @@ def _within_depth(
     return False
 
 
+def _remaining_needle_budget(
+    effective_timeout: float, elapsed_s: float
+) -> Optional[float]:
+    """Tempo restante real da cota global, para repassar à lane AST.
+
+    ``None`` significa "sem orçamento explícito": cota desativada
+    (``effective_timeout <= 0``) ou já esgotada (``elapsed_s >= cota``). O
+    chamador não envia o campo nesse caso, preservando o contrato anterior.
+
+    Exemplo:
+        >>> _remaining_needle_budget(15.0, 2.0)
+        13.0
+        >>> _remaining_needle_budget(15.0, 15.0) is None
+        True
+    """
+    if effective_timeout <= 0:
+        return None
+    remaining = effective_timeout - elapsed_s
+    return remaining if remaining > 0 else None
+
+
+def _merge_degraded_lanes(
+    grep_lanes: Sequence[str], needle_lanes: Sequence[str]
+) -> List[str]:
+    """Une lanes de degradação sem duplicatas e com causa de corte única.
+
+    A ordem de primeira aparição é preservada. Quando o motor AST já cortou o
+    walk por orçamento (``walk_deadline``), a cota global (``global_timeout``)
+    é a mesma causa vista de outro ângulo e não é reportada em separado
+    (TICKET-SGA-16b).
+
+    Exemplo:
+        >>> _merge_degraded_lanes(["ripgrep_lexical"], ["needle_ast"])
+        ['ripgrep_lexical', 'needle_ast']
+    """
+    merged: List[str] = []
+    for lane in list(grep_lanes) + list(needle_lanes):
+        if lane and lane not in merged:
+            merged.append(lane)
+    if WALK_DEADLINE_LANE in merged and GLOBAL_TIMEOUT_LANE in merged:
+        merged.remove(GLOBAL_TIMEOUT_LANE)
+    return merged
+
+
 class QmdHybridSearchEngine:
     """Motor Híbrido de Busca Cirúrgica (Needle 3 + Ripgrep + RRF)."""
 
@@ -209,7 +261,6 @@ class QmdHybridSearchEngine:
         # autoridade do Needle Local) + raízes autorizadas resolvidas.
         self.workspace_root = self._resolve_workspace(workspace_root)
         self.allowed_roots: List[Path] = resolve_allowed_roots(self.workspace_root)
-        self.needle_engine = LocalNeedleEngine(workspace_root=str(self.workspace_root))
         self.rg_binary = find_rg_binary()
 
     def _resolve_workspace(self, workspace_root: Optional[str] = None) -> Path:
@@ -642,7 +693,7 @@ class QmdHybridSearchEngine:
             "warnings": [
                 f"Busca híbrida excedeu o timeout global de {effective_timeout}s."
             ],
-            "degraded_lanes": ["global_timeout"],
+            "degraded_lanes": [GLOBAL_TIMEOUT_LANE],
         }
 
     async def search(
@@ -677,6 +728,12 @@ class QmdHybridSearchEngine:
         * ``exclude_patterns`` soma exclusões pontuais às universais padrão e ao
           ``.cirurgicignore`` da raiz do workspace (se existir), aplicadas de
           forma idêntica nas rotas léxica (ripgrep/grep) e AST (walk).
+        * TICKET-SGA-16b — a lane AST recebe ``Needle3Query.timeout_s`` com o
+          tempo restante real da cota global, calculado quando a lane é criada.
+          O motor corta o walk por conta própria e sinaliza ``walk_deadline``;
+          o ``asyncio.wait_for`` e o cancelamento explícito das tasks seguem
+          como última linha de defesa (a thread já em execução não pode ser
+          morta à força pelo wrapper).
 
         Exemplo:
             >>> import asyncio
@@ -709,7 +766,19 @@ class QmdHybridSearchEngine:
             )
         )
 
-        # 2. Executa busca semântica/AST via Needle 3 (com diagnóstico)
+        # 2. Executa busca semântica/AST via Needle 3 (com diagnóstico).
+        # TICKET-SGA-16b: o orçamento é o restante REAL da cota global no
+        # instante de criação da lane. Sem tempo restante (ou cota desativada),
+        # o campo é omitido e o contrato anterior permanece intacto.
+        needle_budget_s = _remaining_needle_budget(
+            effective_timeout, time.perf_counter() - t0
+        )
+        # TICKET-SGA-16b: motor POR REQUISIÇÃO. Quando o `wait_for` estoura, a
+        # thread do walk sobrevive ao cancelamento do await; se ela
+        # compartilhasse a instância, seu estado de diagnóstico (`walk_deadline`,
+        # warnings) contaminaria a próxima busca. A instância própria isola o
+        # estado por chamada; o SymbolIndex continua global e thread-safe.
+        needle_engine = LocalNeedleEngine(workspace_root=str(self.workspace_root))
         needle_q = Needle3Query(
             query=query,
             scope=scope,
@@ -720,10 +789,11 @@ class QmdHybridSearchEngine:
             relational_depth=depth if depth is not None else 2,
             max_depth=depth,
             exclude_patterns=list(exclude_patterns) if exclude_patterns else None,
+            timeout_s=needle_budget_s,
             preserve_relational_integrity=True,
         )
         needle_task = asyncio.create_task(
-            self.needle_engine.search_with_diagnostics(needle_q)
+            needle_engine.search_with_diagnostics(needle_q)
         )
 
         if effective_timeout > 0:
@@ -753,14 +823,32 @@ class QmdHybridSearchEngine:
         # mesmo quando o `wait_for` não dispara. Nesse caminho as duas lanes já
         # concluíram (nada órfão), mas o tempo total pode ter estourado a cota
         # — devolver `partial` mascararia o timeout.
+        # TICKET-SGA-16b: se o corte efetivo já foi o deadline do motor AST
+        # (`walk_deadline`), não reportamos uma segunda causa. O resultado
+        # parcial é preservado e a lane do motor é a única causa do corte.
         elapsed_s = time.perf_counter() - t0
-        if effective_timeout > 0 and elapsed_s >= effective_timeout:
+        engine_deadline_cut = WALK_DEADLINE_LANE in needle_degraded
+        if (
+            effective_timeout > 0
+            and elapsed_s >= effective_timeout
+            and not engine_deadline_cut
+        ):
             return self._build_timeout_response(
                 effective_timeout, round(elapsed_s * 1000.0, 2)
             )
 
         warnings: List[str] = list(grep_warnings) + list(needle_warnings)
-        degraded_lanes: List[str] = list(grep_degraded) + list(needle_degraded)
+        degraded_lanes: List[str] = _merge_degraded_lanes(
+            grep_degraded, needle_degraded
+        )
+        if WALK_DEADLINE_LANE in degraded_lanes and not any(
+            "deadline" in warning.lower() for warning in warnings
+        ):
+            warnings.append(
+                "Needle AST: walk interrompido pelo orçamento de tempo restante "
+                f"({WALK_DEADLINE_LANE}) — resultado parcial; refine `scope` ou "
+                "aumente `timeout`."
+            )
 
         # 3. Ranqueamento de Arquivos
         # Grep: ordem conjuntiva — arquivos que cobrem mais termos DISTINTOS da

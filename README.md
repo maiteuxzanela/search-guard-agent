@@ -403,6 +403,27 @@ listing (`git ls-files --others --ignored --exclude-per-directory=.gitignore
   worktree, or the listing fails/times out, the layer is skipped rather than
   over-excluding.
 
+### Time budget and cancellation (hybrid route)
+
+The hybrid search can be called with a per-request time budget. The wrapper
+computes the remaining real budget and passes it to the AST route as
+`timeout_s`, an additive and optional field on the internal query contract;
+when no budget is supplied the field is omitted and behavior is identical to
+before.
+
+- **One cause per response:** when the AST engine cuts its walk on the budget
+  it reports `walk_deadline`, and the wrapper replaces `global_timeout` with
+  it in the same cut instead of reporting two independent causes.
+- **Per-request engine:** each call builds its own AST engine. A walk thread
+  that outlives a canceled await keeps its diagnostics to itself, so a
+  canceled search cannot contaminate the next one.
+- **Known limitation:** with a very short budget the wrapper's `wait_for` can
+  fire before the engine signals its own cut. In that case the response is
+  reported as `global_timeout` with zero snippets; partial results are only
+  preserved when the engine reaches its deadline first. This is expected
+  behavior, not a defect: the `wait_for` and task cancellation remain the
+  last line of defense.
+
 ### `exclude_patterns` (per-call, search tools only)
 
 Pass extra globs for a single invocation without touching the file. This

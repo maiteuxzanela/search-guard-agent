@@ -1049,6 +1049,17 @@ class Needle3Query(BaseModel):
             items = [str(item).strip() for item in v if str(item).strip()]
             return items or None
         return None
+    timeout_s: Optional[float] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Orçamento de tempo restante, em segundos, para a busca interna do motor "
+            "(TICKET-SGA-16b). Campo aditivo e interno: não é exposto na superfície "
+            "MCP. ``None`` preserva o comportamento anterior (sem orçamento "
+            "explícito); valores <= 0 são rejeitados na validação e o wrapper omite "
+            "o campo quando não há tempo restante."
+        ),
+    )
     preserve_relational_integrity: bool = Field(
         default=True,
         description="Se verdadeiro, garante que dependências relacionais do recorte sejam incluídas sem truncamento arbitrário."
