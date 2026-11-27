@@ -379,6 +379,30 @@ restarting the MCP server. Its patterns are **summed** with the universal
 builtins and any per-call `exclude_patterns` — they never remove or override
 those.
 
+### `.gitignore` (workspace-level, AST route)
+
+When the workspace is a real git worktree, the AST route also honors the
+repository's `.gitignore` files — root and nested — exactly as git does:
+negation (`!`), root anchoring (`/name`), `**`, and per-directory files. The
+layer is **on by default** for parity with the lexical route (ripgrep already
+honors `.gitignore` natively) and mirrors git's rule that a file cannot be
+re-included while its parent directory is excluded.
+
+The semantic is delegated to the system `git` binary with a single batch
+listing (`git ls-files --others --ignored --exclude-per-directory=.gitignore
+--directory`), so no new dependency is required. Only `.gitignore` is read:
+`.git/info/exclude` and the global excludes file are out of scope.
+
+- **Emergency off switch:** set `CIRURGIC_USE_GITIGNORE=0` (also accepts
+  `false`, `off`, `no`). The variable is read on every call.
+- **Additive:** the layer never removes the builtin safe defaults, the
+  `.cirurgicignore` patterns, or per-call `exclude_patterns`.
+- **Escape hatch:** an explicit `scope` pointing inside a git-ignored subtree
+  pierces **only** this layer; builtins and `.cirurgicignore` still apply.
+- **Safe fallback:** if git is unavailable, the workspace is not a git
+  worktree, or the listing fails/times out, the layer is skipped rather than
+  over-excluding.
+
 ### `exclude_patterns` (per-call, search tools only)
 
 Pass extra globs for a single invocation without touching the file. This

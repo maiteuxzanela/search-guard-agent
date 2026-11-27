@@ -12,11 +12,12 @@ import logging
 import math
 import os
 import re
+import subprocess
 import threading
 import time
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..core.schemas import CHARS_PER_TOKEN, Needle3Query, Needle3Response, Needle3Snippet
 from .ast_cache import file_size_allowed, file_stat_key, get_file_index, set_file_index
@@ -370,6 +371,25 @@ UNIVERSAL_EXCLUDED_DIRS = frozenset(
 # Nome canônico do arquivo de exclusão por-workspace (subset de .gitignore).
 CIRURGICIGNORE_FILENAME = ".cirurgicignore"
 
+# TICKET-SGA-16a — Paridade das camadas de exclusão: a rota AST (walk do
+# Needle) honra o `.gitignore` do workspace, como a rota léxica (ripgrep) já
+# faz nativamente. A camada é ADITIVA e LIGADA por padrão; o desligamento é
+# emergencial via `CIRURGIC_USE_GITIGNORE=0` (lido a cada busca, como o gate
+# Tree-Sitter). A semântica de negação/ancoragem/`**`/`.gitignore` aninhado é
+# delegada ao próprio git em uma listagem em lote — sem dependência nova.
+GITIGNORE_ENV = "CIRURGIC_USE_GITIGNORE"
+GITIGNORE_EXCLUDE_FILE = ".gitignore"
+# Cota do probe de repositório e da listagem em lote (batch). Estouro ou erro
+# => camada não aplicada (fallback que nunca over-exclui).
+GITIGNORE_PROBE_TIMEOUT_S = 10.0
+GITIGNORE_LIST_TIMEOUT_S = 15.0
+
+# Nomes canônicos das camadas de exclusão de candidatos (ordem estável).
+LAYER_BUILTINS = "builtins"
+LAYER_WORKSPACE_IGNORE = "workspace_ignore"
+LAYER_EXPLICIT_PATTERNS = "explicit_patterns"
+LAYER_GITIGNORE = "gitignore"
+
 
 def has_glob_chars(pattern: str) -> bool:
     """True quando o padrão contém curingas (`*`, `?` ou `[`)."""
@@ -504,6 +524,163 @@ def exclude_patterns_to_rg_globs(patterns: Sequence[str]) -> List[str]:
     return globs
 
 
+def gitignore_layer_enabled() -> bool:
+    """Gate da camada `.gitignore` na rota AST (lido a cada chamada).
+
+    Ligada por padrão, para paridade com a rota léxica. ``CIRURGIC_USE_GITIGNORE``
+    com valor ``0``/``false``/``off``/``no`` desliga a camada como escape
+    emergencial — os demais valores (ou ausência) mantêm a camada ativa.
+    """
+    raw = os.environ.get(GITIGNORE_ENV)
+    if raw is None:
+        return True
+    return raw.strip().lower() not in {"0", "false", "off", "no"}
+
+
+def exclusion_layer_names(
+    *,
+    gitignore_applied: bool,
+    workspace_ignore_applied: bool = False,
+    explicit_patterns_applied: bool = False,
+) -> Tuple[str, ...]:
+    """Nomes das camadas aditivas de exclusão aplicadas (função pura, sem I/O).
+
+    Ordem estável: ``builtins`` sempre presente; depois ``workspace_ignore`` e
+    ``explicit_patterns`` quando há padrões efetivos; ``gitignore`` apenas
+    quando a camada foi de fato aplicada nesta descoberta de candidatos.
+
+    Exemplo:
+        >>> exclusion_layer_names(gitignore_applied=True, workspace_ignore_applied=True)
+        ('builtins', 'workspace_ignore', 'gitignore')
+    """
+    layers: List[str] = [LAYER_BUILTINS]
+    if workspace_ignore_applied:
+        layers.append(LAYER_WORKSPACE_IGNORE)
+    if explicit_patterns_applied:
+        layers.append(LAYER_EXPLICIT_PATTERNS)
+    if gitignore_applied:
+        layers.append(LAYER_GITIGNORE)
+    return tuple(layers)
+
+
+class GitIgnoreIndex:
+    """Caminhos ignorados pelo git, relativos à raiz do workspace.
+
+    ``files`` guarda caminhos exatos de arquivos ignorados; ``dirs`` guarda
+    diretórios inteiramente ignorados (a listagem do git os colapsa com
+    ``--directory``). Qualquer descendente de um diretório em ``dirs`` está
+    ignorado — mesma semântica de poda do git (não há re-inclusão de arquivo
+    sob diretório excluído).
+    """
+
+    __slots__ = ("files", "dirs")
+
+    def __init__(self, files: Iterable[str] = (), dirs: Iterable[str] = ()) -> None:
+        self.files = frozenset(files)
+        self.dirs = frozenset(dirs)
+
+    def is_ignored(self, rel_path: str) -> bool:
+        """Avalia um caminho relativo à raiz contra o índice do git.
+
+        Exemplo:
+            >>> GitIgnoreIndex(dirs=["build"]).is_ignored("build/x.py")
+            True
+        """
+        parts = [
+            part
+            for part in str(rel_path).replace("\\", "/").split("/")
+            if part and part != "."
+        ]
+        if not parts:
+            return False
+        for depth in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:depth])
+            if prefix in self.dirs:
+                return True
+            if depth == len(parts) and prefix in self.files:
+                return True
+        return False
+
+
+def load_gitignore_index(workspace_root: Path) -> Optional[GitIgnoreIndex]:
+    """Índice dos caminhos ignorados pelo `.gitignore` do workspace via git.
+
+    Delega a semântica ao próprio binário ``git`` (negação ``!``, ancoragem,
+    ``**`` e `.gitignore` aninhado), em uma listagem única e em lote — sem
+    reimplementar o normalizador restrito do ``.cirurgicignore`` (que descarta
+    negação e geraria over-exclusion silenciosa) e sem dependência nova.
+
+    Apenas `.gitignore` entra: ``--exclude-per-directory`` não lê o
+    ``.git/info/exclude`` nem o excludes file global, que ficam fora do escopo
+    desta camada (TICKET-SGA-16c).
+
+    Retorna ``None`` — camada não aplicada — quando não é possível aplicar com
+    segurança: ``CIRURGIC_USE_GITIGNORE=0``, git ausente, workspace fora de
+    repositório, estouro de cota ou erro do git. Nesses casos a busca segue
+    com as demais camadas, nunca over-excluindo por heurística própria.
+    """
+    if not gitignore_layer_enabled():
+        return None
+    root = Path(workspace_root)
+    probe_cmd = ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"]
+    try:
+        probe = subprocess.run(
+            probe_cmd,
+            capture_output=True,
+            text=True,
+            timeout=GITIGNORE_PROBE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as probe_err:
+        logger.debug("gitignore: git indisponível (%s) — camada não aplicada", probe_err)
+        return None
+    if probe.returncode != 0 or probe.stdout.strip() != "true":
+        logger.debug("gitignore: workspace fora de repositório git — camada não aplicada")
+        return None
+
+    list_cmd = [
+        "git",
+        "-C",
+        str(root),
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        f"--exclude-per-directory={GITIGNORE_EXCLUDE_FILE}",
+        "--directory",
+    ]
+    try:
+        listing = subprocess.run(
+            list_cmd,
+            capture_output=True,
+            timeout=GITIGNORE_LIST_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as list_err:
+        logger.debug("gitignore: listagem falhou (%s) — camada não aplicada", list_err)
+        return None
+    if listing.returncode != 0:
+        logger.debug(
+            "gitignore: ls-files rc=%s — camada não aplicada", listing.returncode
+        )
+        return None
+
+    files: List[str] = []
+    dirs: List[str] = []
+    for raw_entry in listing.stdout.split(b"\0"):
+        if not raw_entry:
+            continue
+        entry = raw_entry.decode("utf-8", errors="replace").replace("\\", "/")
+        if entry in {".", ".."} or entry.startswith("../"):
+            # Workspace é subdiretório do repositório: só o perímetro importa.
+            continue
+        if entry.endswith("/"):
+            dirs.append(entry.rstrip("/"))
+        else:
+            files.append(entry)
+    return GitIgnoreIndex(files, dirs)
+
+
 def is_ignored_artifact(
     file_path: Path,
     rel_path: str,
@@ -601,6 +778,11 @@ class LocalNeedleEngine:
         # AST falhou por I/O em um dos candidatos).
         self.last_warnings: List[str] = []
         self.last_degraded_lanes: List[str] = []
+        # TICKET-SGA-16a — camadas aditivas aplicadas na última descoberta de
+        # candidatos (nomes estáveis para diagnóstico/publicação a jusante).
+        self.last_exclusion_layers: Tuple[str, ...] = exclusion_layer_names(
+            gitignore_applied=False
+        )
 
     def _resolve_workspace(self, workspace_root: Optional[str] = None) -> Path:
         """Resolve a raiz do workspace de forma canônica e validada pela sandbox.
@@ -1279,6 +1461,13 @@ class LocalNeedleEngine:
         por aí que regras particulares de ambiente entram, sem hardcoding.
         ``max_depth`` (None = ilimitado) corta a árvore de diretórios em
         ``max_depth`` níveis abaixo de cada alvo de escopo.
+
+        TICKET-SGA-16a: com repositório git real, a camada ``.gitignore``
+        (negação, ancoragem, ``**`` e arquivos aninhados) também poda o walk,
+        em paridade com a rota léxica. A camada é aditiva e desligável por
+        ``CIRURGIC_USE_GITIGNORE=0``; sem git/repositório ela não é aplicada.
+        ``scope`` explícito para dentro de subtree ignorado fura apenas essa
+        camada — builtins e ``.cirurgicignore`` continuam valendo.
         """
         primary: List[Path] = []
         secondary: List[Path] = []
@@ -1302,6 +1491,13 @@ class LocalNeedleEngine:
 
         ignored_dirs = UNIVERSAL_EXCLUDED_DIRS
         extra_patterns = merge_exclude_patterns(exclude_patterns, self.workspace_root)
+        # Flags das camadas aditivas (TICKET-SGA-16a).
+        workspace_patterns = load_cirurgicignore(self.workspace_root)
+        explicit_normalized: List[str] = []
+        for item in exclude_patterns or ():
+            normalized = normalize_ignore_pattern(str(item))
+            if normalized:
+                explicit_normalized.append(normalized)
 
         def relative(candidate: Path) -> str:
             try:
@@ -1309,9 +1505,46 @@ class LocalNeedleEngine:
             except ValueError:
                 return str(candidate)
 
+        def relative_posix(candidate: Path) -> str:
+            return relative(candidate).replace("\\", "/")
+
+        # Camada .gitignore (TICKET-SGA-16a): só é aplicada quando o git real
+        # confirma um worktree. Qualquer falha retorna None e a busca segue com
+        # as demais camadas (fallback que nunca over-exclui).
+        gitignore_index: Optional[GitIgnoreIndex] = (
+            load_gitignore_index(self.workspace_root)
+            if gitignore_layer_enabled()
+            else None
+        )
+        self.last_exclusion_layers = exclusion_layer_names(
+            gitignore_applied=gitignore_index is not None,
+            workspace_ignore_applied=bool(workspace_patterns),
+            explicit_patterns_applied=bool(explicit_normalized),
+        )
+
+        # Escape hatch: scope explícito para dentro de subtree ignorado fura SÓ
+        # a camada .gitignore (builtins e .cirurgicignore continuam valendo).
+        gitignore_exempt_roots: List[str] = []
+        if gitignore_index is not None and scope:
+            for tdir in target_dirs:
+                rel_target = relative_posix(tdir)
+                if rel_target not in {"", "."} and gitignore_index.is_ignored(rel_target):
+                    gitignore_exempt_roots.append(rel_target)
+
+        def gitignore_hidden(rel_path: str) -> bool:
+            if gitignore_index is None:
+                return False
+            for exempt_root in gitignore_exempt_roots:
+                if rel_path == exempt_root or rel_path.startswith(exempt_root + "/"):
+                    return False
+            return gitignore_index.is_ignored(rel_path)
+
         def collect(candidate: Path) -> bool:
             """Enfileira o candidato; retorna False quando o teto primário fecha."""
-            if is_ignored_artifact(candidate, relative(candidate), extra_patterns):
+            rel_path = relative(candidate)
+            if gitignore_hidden(rel_path.replace("\\", "/")):
+                return True
+            if is_ignored_artifact(candidate, rel_path, extra_patterns):
                 return True
             bucket = primary if candidate.suffix.lower() in SOURCE_EXTENSIONS else secondary
             if len(bucket) < MAX_CANDIDATE_FILES:
@@ -1343,6 +1576,7 @@ class LocalNeedleEngine:
                     for d in dirs
                     if d not in ignored_dirs
                     and not path_is_excluded(relative(Path(root) / d), extra_patterns)
+                    and not gitignore_hidden(relative_posix(Path(root) / d))
                 )
                 for f in sorted(files):
                     if not f.endswith(tuple(ALLOWED_EXTENSIONS)):
@@ -1369,6 +1603,17 @@ class LocalNeedleEngine:
 
         self.candidates_found = len(selected)
         return selected
+
+    def applied_exclusion_layers(self) -> Tuple[str, ...]:
+        """Nomes das camadas aditivas aplicadas na última descoberta de candidatos.
+
+        Função pura sobre o estado registrado (sem I/O): ``builtins`` sempre;
+        ``workspace_ignore``/``explicit_patterns`` quando havia padrões
+        efetivos; ``gitignore`` quando a listagem do git foi aplicada. Serve
+        para diagnóstico e para publicação a jusante sem alterar o contrato
+        MCP (TICKET-SGA-16a).
+        """
+        return tuple(self.last_exclusion_layers)
 
     async def search(self, query: Needle3Query) -> Needle3Response:
         """Executa a busca fora do event loop (worker thread do asyncio)."""
