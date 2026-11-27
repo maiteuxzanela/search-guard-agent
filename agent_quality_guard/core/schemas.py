@@ -913,6 +913,23 @@ class AgentQualityGuardResponse(NeedleVerifyDeliveryResponse):
             "pipenv | server_fallback."
         ),
     )
+    # --- Ambiente hermético da execução (TICKET-SGA-15) ---
+    effective_env: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=(
+            "Caminhos do ambiente efetivo da execução auditada: chaves fixas "
+            "`home`, `config`, `data`, `state`, `cache`, `runtime`, `tmp`, com "
+            "caminhos absolutos. `None` quando a execução não forneceu o relatório, "
+            "preservando o payload anterior."
+        ),
+    )
+    host_secret_var_names: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Nomes (nunca valores) das variáveis com aparência de segredo herdadas "
+            "do hospedeiro. Lista vazia quando a execução não forneceu o relatório."
+        ),
+    )
     # --- Cobertura Kotlin (TICKET-SGA-14 Fase B) ---
     kotlin_sources_count: int = Field(
         default=0,

@@ -362,7 +362,48 @@ class TestNodeTsBunStack(unittest.TestCase):
             self.assertTrue(res["failure_details"])
 
     def test_run_tests_node_ts_bun_propagates_isolated_tmpdir(self):
-        """Prova real de isolamento: o subprocesso observa o TMPDIR injetado pelo runner."""
+        """Prova real: TMPDIR do filho é subdiretório próprio, existente e gravável.
+
+        Contrato do isolamento hermético: a raiz é criada DENTRO do diretório do
+        chamador, e ``TMPDIR`` aponta para ``<raiz>/tmp`` — nunca o próprio
+        diretório do chamador nem o ``TMPDIR`` do hospedeiro. O probe grava um
+        marcador dentro do TMPDIR recebido: se o diretório não existisse ou não
+        fosse gravável, o subprocesso falharia e a suíte não passaria.
+        """
+        host_tmpdir = os.environ.get("TMPDIR")
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            tmp = ws / "needle_isolated_tmp"
+            tmp.mkdir()
+            self._write(ws, "package.json", '{"name": "x", "type": "module"}')
+            self._write(
+                ws,
+                "tests/run_all.mjs",
+                "import { realpathSync, statSync, writeFileSync } from 'node:fs';\n"
+                "import { join } from 'node:path';\n"
+                "const dir = process.env.TMPDIR || '';\n"
+                "if (!statSync(dir).isDirectory()) throw new Error('TMPDIR nao e diretorio');\n"
+                "const marker = join(dir, 'probe_marker.txt');\n"
+                "writeFileSync(marker, 'ok');\n"
+                "writeFileSync('tmpdir_probe.txt', [dir, realpathSync(dir), realpathSync(marker)].join('\\n'));\n"
+                "console.log('SUÍTES: 1/1 passaram');\n",
+            )
+            res = MultiStackRunner.run_tests(ws, "NODE_TS_BUN", tmp)
+            self.assertTrue(res["passed"], res["summary"])
+            raw_dir, resolved_dir, resolved_marker = (ws / "tmpdir_probe.txt").read_text(
+                encoding="utf-8"
+            ).split("\n")
+            probe = Path(resolved_dir)
+            self.assertTrue(probe.is_absolute(), resolved_dir)
+            self.assertEqual(probe, Path(probe).resolve())
+            self.assertEqual(probe.name, "tmp")
+            self.assertNotEqual(str(probe), str(tmp))
+            self.assertTrue(probe.is_relative_to(tmp), f"{probe} fora de {tmp}")
+            self.assertEqual(Path(resolved_marker).parent, probe)
+            self.assertNotEqual(str(probe), host_tmpdir or "")
+
+    def test_run_tests_node_ts_bun_isolates_home_and_xdg(self):
+        """Contrato hermético também no caso Node: HOME/XDG_* não vêm do hospedeiro."""
         with tempfile.TemporaryDirectory() as d:
             ws = Path(d)
             tmp = ws / "needle_isolated_tmp"
@@ -372,13 +413,28 @@ class TestNodeTsBunStack(unittest.TestCase):
                 ws,
                 "tests/run_all.mjs",
                 "import { writeFileSync } from 'node:fs';\n"
-                "writeFileSync('tmpdir_probe.txt', process.env.TMPDIR || 'UNSET');\n"
+                "const keys = ['HOME','XDG_CONFIG_HOME','XDG_STATE_HOME','XDG_DATA_HOME',"
+                "'XDG_RUNTIME_DIR','XDG_CACHE_HOME','TMPDIR'];\n"
+                "writeFileSync('env_probe.json', JSON.stringify("
+                "Object.fromEntries(keys.map((k) => [k, process.env[k] || null]))));\n"
                 "console.log('SUÍTES: 1/1 passaram');\n",
             )
             res = MultiStackRunner.run_tests(ws, "NODE_TS_BUN", tmp)
             self.assertTrue(res["passed"], res["summary"])
-            probe = (ws / "tmpdir_probe.txt").read_text(encoding="utf-8")
-            self.assertEqual(probe, str(tmp))
+            probe = json.loads((ws / "env_probe.json").read_text(encoding="utf-8"))
+            root = Path(probe["HOME"]).parent
+            self.assertTrue(root.name.startswith("hermetic-"), root)
+            self.assertNotEqual(probe["HOME"], os.environ.get("HOME"))
+            for key in (
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_STATE_HOME",
+                "XDG_DATA_HOME",
+                "XDG_RUNTIME_DIR",
+                "TMPDIR",
+            ):
+                self.assertEqual(Path(probe[key]).parent, root, key)
+            self.assertTrue(probe["XDG_CACHE_HOME"], "cache do guard ausente")
 
     def test_run_tests_node_ts_bun_node_test_cascade(self):
         """Sem run_all.mjs nem scripts.test -> cascata `node --test tests/*.mjs` (TAP)."""

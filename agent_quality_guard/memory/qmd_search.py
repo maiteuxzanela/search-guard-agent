@@ -131,27 +131,61 @@ def _type_multiplier(file_path: str, documentation_scope: bool) -> float:
         return SOURCE_CODE_BOOST
     return 1.0
 
-# Candidatos para o binário do ripgrep (rg)
+#: Override explícito do binário do ripgrep (caminho absoluto).
+RG_BINARY_ENV_VAR = "JEV_RG_BINARY"
+
+#: Candidatos conhecidos (resolvidos por chamada: ``HOME`` pode ser hermético).
 KNOWN_RG_PATHS = [
     str(Path.home() / ".local/node/lib/node_modules/@deepseek-ai/dsh/node_modules/@vscode/ripgrep-linux-x64/bin/rg"),
     str(Path.home() / ".local/share/antigravity-ide/resources/app/node_modules/@vscode/ripgrep/bin/rg"),
 ]
 
 
+def _known_rg_paths() -> List[str]:
+    """Candidatos conhecidos recalculados com o ``HOME`` vigente na chamada.
+
+    ``KNOWN_RG_PATHS`` é capturado no import; sob ambiente hermético
+    (TICKET-SGA-15) esse ``HOME`` pode não ser o do hospedeiro. Recalcular aqui
+    mantém a cadeia útil mesmo quando o módulo foi importado dentro da execução
+    isolada, sem remover a constante pública histórica.
+    """
+    candidates = [
+        str(Path.home() / ".local/node/lib/node_modules/@deepseek-ai/dsh/node_modules/@vscode/ripgrep-linux-x64/bin/rg"),
+        str(Path.home() / ".local/share/antigravity-ide/resources/app/node_modules/@vscode/ripgrep/bin/rg"),
+    ]
+    for p in KNOWN_RG_PATHS:
+        if p not in candidates:
+            candidates.append(p)
+    return candidates
+
+
 def find_rg_binary() -> Optional[str]:
     """Localiza o binário do ripgrep disponível no sistema.
+
+    Ordem (contrato TICKET-SGA-15): ``JEV_RG_BINARY`` (se existir e for
+    executável) -> ``shutil.which("rg")`` -> caminhos conhecidos -> ``None``.
+    Override inválido é ignorado com aviso de debug, sem interromper a cadeia.
 
     Exemplo:
         >>> p = find_rg_binary()
         >>> p is None or isinstance(p, str)
         True
     """
-    for p in KNOWN_RG_PATHS:
-        if os.path.isfile(p) and os.access(p, os.X_OK):
-            return p
+    override = os.environ.get(RG_BINARY_ENV_VAR)
+    if override:
+        if os.path.isfile(override) and os.access(override, os.X_OK):
+            return override
+        logger.debug(
+            "%s ignorado: %r não é arquivo executável; seguindo cadeia de resolução.",
+            RG_BINARY_ENV_VAR,
+            override,
+        )
     system_rg = shutil.which("rg")
     if system_rg and os.access(system_rg, os.X_OK):
         return system_rg
+    for p in _known_rg_paths():
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
     return None
 
 

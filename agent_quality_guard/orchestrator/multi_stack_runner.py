@@ -35,7 +35,16 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
+
+from agent_quality_guard.orchestrator.hermetic_env import (
+    HermeticEnvError,
+    build_hermetic_env,
+    cleanup_hermetic_env,
+    effective_env_paths,
+    hermetic_environment,
+    inherited_secret_var_names,
+)
 
 logger = logging.getLogger("agent_quality_guard.multi_stack")
 
@@ -852,7 +861,12 @@ class MultiStackRunner:
 
     @classmethod
     def run_tests(cls, workspace_path: Path, stack: str, tmp_dir: Path) -> Dict[str, Any]:
-        """Executa a suíte real da stack detectada com TMPDIR isolado e teto de 600s.
+        """Executa a suíte real da stack detectada em ambiente hermético por execução.
+
+        O ambiente da suíte (``HOME``/``XDG_*``/``TMPDIR``) é criado por
+        :func:`~agent_quality_guard.orchestrator.hermetic_env.build_hermetic_env`
+        sob ``tmp_dir`` — nunca herdado do hospedeiro. Sem esse ambiente a
+        execução NÃO é aprovada: devolve ``INCONCLUSIVE`` com motivo explícito.
 
         Nenhum caminho devolve ``passed=True`` sem evidência: stack sem runner,
         binário ausente, timeout ou zero testes executados viram
@@ -864,31 +878,57 @@ class MultiStackRunner:
             (False, 'INCONCLUSIVE')
         """
         start = time.time()
-        env = os.environ.copy()
-        env["TMPDIR"] = str(tmp_dir)
-
         try:
-            if stack == "REACT_NATIVE_EXPO":
-                return cls._run_react_native_suite(workspace_path, env, start)
-            if stack in ("NODE_TS_BUN", "NODE_JS_GENERIC", "WEB_JS_FIREBASE"):
-                return cls._run_node_ts_suite(workspace_path, env, start)
-            if stack.startswith("PYTHON"):
-                return cls._run_python_pytest_suite(workspace_path, env, start)
-            if stack == "RUST_CARGO":
-                return cls._run_rust_suite(workspace_path, env, start)
-            if stack == "GO_MODULE":
-                return cls._run_go_suite(workspace_path, env, start)
-            if stack == "DART_FLUTTER":
-                return cls._run_dart_suite(workspace_path, env, start)
-        except subprocess.TimeoutExpired:
-            return cls._build_test_result(
+            with hermetic_environment(tmp_dir, os.environ) as env:
+                try:
+                    result = cls._run_tests_in_env(workspace_path, stack, env, start)
+                except subprocess.TimeoutExpired:
+                    result = cls._build_test_result(
+                        passed=False, total_passed=0, total_failed=0,
+                        summary=f"Stack {stack}: timeout de {_TEST_COMMAND_TIMEOUT_SECONDS:.0f}s excedido",
+                        failure_details=[f"Timeout de {_TEST_COMMAND_TIMEOUT_SECONDS:.0f}s durante a suíte."],
+                        start=start, evidence=False, verdict_state=VERDICT_INCONCLUSIVE,
+                        reason="timeout",
+                    )
+                # Caminhos do contrato expostos como dado estruturado: distinguem
+                # falha de código de falha de ambiente no relatório. Nunca o env
+                # inteiro. A raiz é removida no fim da execução; com
+                # JEV_KEEP_HERMETIC=1 ela permanece para investigação.
+                result["effective_env"] = effective_env_paths(env)
+                result["host_secret_var_names"] = inherited_secret_var_names(os.environ)
+                return result
+        except HermeticEnvError as hermetic_error:
+            result = cls._build_test_result(
                 passed=False, total_passed=0, total_failed=0,
-                summary=f"Stack {stack}: timeout de {_TEST_COMMAND_TIMEOUT_SECONDS:.0f}s excedido",
-                failure_details=[f"Timeout de {_TEST_COMMAND_TIMEOUT_SECONDS:.0f}s durante a suíte."],
+                summary=f"Stack {stack}: ambiente isolado indisponível ({hermetic_error})",
+                failure_details=[
+                    f"Ambiente hermetico indisponivel: {hermetic_error}. "
+                    "Sem HOME/XDG_* proprios a evidencia executada nao e confiavel."
+                ],
                 start=start, evidence=False, verdict_state=VERDICT_INCONCLUSIVE,
-                reason="timeout",
+                reason="hermetic_env_unavailable",
             )
+            result["effective_env"] = None
+            result["host_secret_var_names"] = inherited_secret_var_names(os.environ)
+            return result
 
+    @classmethod
+    def _run_tests_in_env(
+        cls, workspace_path: Path, stack: str, env: Dict[str, str], start: float,
+    ) -> Dict[str, Any]:
+        """Despacha a suíte da stack no ambiente hermético já criado."""
+        if stack == "REACT_NATIVE_EXPO":
+            return cls._run_react_native_suite(workspace_path, env, start)
+        if stack in ("NODE_TS_BUN", "NODE_JS_GENERIC", "WEB_JS_FIREBASE"):
+            return cls._run_node_ts_suite(workspace_path, env, start)
+        if stack.startswith("PYTHON"):
+            return cls._run_python_pytest_suite(workspace_path, env, start)
+        if stack == "RUST_CARGO":
+            return cls._run_rust_suite(workspace_path, env, start)
+        if stack == "GO_MODULE":
+            return cls._run_go_suite(workspace_path, env, start)
+        if stack == "DART_FLUTTER":
+            return cls._run_dart_suite(workspace_path, env, start)
         return cls._build_test_result(
             passed=False, total_passed=0, total_failed=0,
             summary=f"Stack {stack} não possui runner de testes disponível",
@@ -1744,19 +1784,64 @@ class MultiStackRunner:
         operacional vira ``inconclusive_reasons``/``critical_failures`` — NUNCA
         é silenciado como "zero erros".
 
+        Roda no ambiente hermético da execução; a raiz é removida no fim
+        (``JEV_KEEP_HERMETIC=1`` preserva para investigação).
+
         Exemplo:
             >>> res = MultiStackRunner.run_native_bridge(Path("."), "PYTHON_GENERIC")
             >>> set(res) >= {"blocking", "warnings", "tools", "total_files", "engine"}
             True
         """
         started = time.monotonic()
+        env_source = os.environ
+        try:
+            env = build_hermetic_env(Path(tempfile.gettempdir()) / "needle_tmp", env_source)
+        except HermeticEnvError as hermetic_error:
+            return {
+                "blocking": [],
+                "warnings": [],
+                "tools": [],
+                "total_files": 0,
+                "engine": "native_toolchain_bridge",
+                "duration": round(time.monotonic() - started, 3),
+                "layer_status": "error",
+                "executed_tools": [],
+                "skipped_tools": {},
+                "critical_failures": ["hermetic_env"],
+                "inconclusive_reasons": [
+                    f"ambiente hermetico indisponivel: {hermetic_error}"
+                ],
+                "kotlin_sources_count": 0,
+                "kotlin_analyzed": False,
+                "kotlin_runner_status": {},
+                "effective_env": None,
+                "host_secret_var_names": inherited_secret_var_names(env_source),
+            }
+        try:
+            return cls._run_native_bridge_in_env(
+                workspace_path, stack, audit_mode, source_files, env, env_source, started
+            )
+        finally:
+            cleanup_hermetic_env(env, env_source)
+
+    @classmethod
+    def _run_native_bridge_in_env(
+        cls,
+        workspace_path: Path,
+        stack: str,
+        audit_mode: str,
+        source_files: Optional[List[Path]],
+        env: Dict[str, str],
+        env_source: Mapping[str, str],
+        started: float,
+    ) -> Dict[str, Any]:
+        """Corpo da Camada 3 no ambiente hermético já criado."""
         deadline = started + cls._native_budget_seconds()
         blocking: List[MultiStackViolation] = []
         warnings: List[MultiStackViolation] = []
         runs: List[NativeToolRun] = []
         workspace_path = Path(workspace_path).resolve()
 
-        env = os.environ.copy()
         env.update({"CI": "1", "NO_COLOR": "1", "FORCE_COLOR": "0", "TERM": "dumb"})
 
         if source_files is None:
@@ -1813,6 +1898,8 @@ class MultiStackRunner:
             "kotlin_sources_count": int(kotlin_info.get("kotlin_sources_count", 0) or 0),
             "kotlin_analyzed": bool(kotlin_info.get("kotlin_analyzed", False)),
             "kotlin_runner_status": dict(kotlin_info.get("kotlin_runner_status") or {}),
+            "effective_env": effective_env_paths(env),
+            "host_secret_var_names": inherited_secret_var_names(env_source),
         }
 
     @staticmethod

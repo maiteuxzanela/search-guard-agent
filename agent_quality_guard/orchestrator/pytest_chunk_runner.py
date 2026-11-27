@@ -12,9 +12,17 @@ import sys
 import time
 import shutil
 import logging
+import tempfile
 import subprocess
 from pathlib import Path
 from typing import List, Dict, Any, Tuple, Optional
+
+from agent_quality_guard.orchestrator.hermetic_env import (
+    HermeticEnvError,
+    effective_env_paths,
+    hermetic_environment,
+    inherited_secret_var_names,
+)
 
 logger = logging.getLogger("agent_quality_guard.orchestrator.pytest_chunk_runner")
 
@@ -347,79 +355,106 @@ class PytestChunkRunner:
         start_time = time.time()
         cmd = [*prefix, "-m", "pytest"] + files + ["-q", "--tb=short"]
 
-        env = os.environ.copy()
-        env["JEV_USE_HERMES"] = "false"
-        env["HF_HUB_OFFLINE"] = "1"
-        env["TRANSFORMERS_OFFLINE"] = "1"
-
+        env_source = os.environ
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=workspace_path,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout_per_chunk,
-            )
-            duration = round(time.time() - start_time, 2)
-            passed = (proc.returncode == 0)
+            with hermetic_environment(Path(tempfile.gettempdir()) / "needle_tmp", env_source) as env:
+                env["JEV_USE_HERMES"] = "false"
+                env["HF_HUB_OFFLINE"] = "1"
+                env["TRANSFORMERS_OFFLINE"] = "1"
+                effective_env = effective_env_paths(env)
 
-            output = proc.stdout + "\n" + proc.stderr
-            passed_count, failed_count = cls._parse_pytest_output(output)
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=workspace_path,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=timeout_per_chunk,
+                    )
+                    duration = round(time.time() - start_time, 2)
+                    passed = (proc.returncode == 0)
 
-            failure_details = []
-            missing_module: Optional[str] = None
-            if not passed:
-                # TICKET-SGA-12 item 1: recorte unificado com a bridge nativa —
-                # nome do teste real + asserção + anexo bruto (sem depender de
-                # cabeçalho "FAILURES", que --tb=short pode omitir).
-                from agent_quality_guard.orchestrator.multi_stack_runner import (  # noqa: PLC0415
-                    MultiStackRunner,
-                )
-                failure_details = MultiStackRunner._failure_details_for(output, "pytest")
-                # TICKET-SGA-13 item 5: falha de importação só é ambiente quando o
-                # interpretador é o fallback do servidor (sem venv do projeto).
-                missing_module = cls._detect_environment_import_error(output)
-                failure_details.append(
-                    f"Interpretador usado: {label} (source: {source})"
-                )
+                    output = proc.stdout + "\n" + proc.stderr
+                    passed_count, failed_count = cls._parse_pytest_output(output)
 
-            return {
-                "chunk_id": chunk_id,
-                "passed": passed,
-                "total_passed": passed_count,
-                "total_failed": failed_count,
-                "execution_time_seconds": duration,
-                "failure_details": failure_details,
-                "file_count": len(files),
-                "evidence": bool(passed_count or failed_count),
-                "interpreter_used": label,
-                "interpreter_source": source,
-                "environment_import_error": (
-                    missing_module if source == INTERPRETER_SERVER_FALLBACK else None
-                ),
-                "verdict_state": (
-                    "VERIFIED_PASS" if passed and (passed_count or failed_count)
-                    else "VERIFIED_FAIL" if (passed_count or failed_count)
-                    else "INCONCLUSIVE"
-                ),
-            }
-        except subprocess.TimeoutExpired:
-            duration = round(time.time() - start_time, 2)
+                    failure_details = []
+                    missing_module: Optional[str] = None
+                    if not passed:
+                        # TICKET-SGA-12 item 1: recorte unificado com a bridge nativa —
+                        # nome do teste real + asserção + anexo bruto (sem depender de
+                        # cabeçalho "FAILURES", que --tb=short pode omitir).
+                        from agent_quality_guard.orchestrator.multi_stack_runner import (  # noqa: PLC0415
+                            MultiStackRunner,
+                        )
+                        failure_details = MultiStackRunner._failure_details_for(output, "pytest")
+                        # TICKET-SGA-13 item 5: falha de importação só é ambiente quando o
+                        # interpretador é o fallback do servidor (sem venv do projeto).
+                        missing_module = cls._detect_environment_import_error(output)
+                        failure_details.append(
+                            f"Interpretador usado: {label} (source: {source})"
+                        )
+
+                    return {
+                        "chunk_id": chunk_id,
+                        "passed": passed,
+                        "total_passed": passed_count,
+                        "total_failed": failed_count,
+                        "execution_time_seconds": duration,
+                        "failure_details": failure_details,
+                        "file_count": len(files),
+                        "evidence": bool(passed_count or failed_count),
+                        "interpreter_used": label,
+                        "interpreter_source": source,
+                        "environment_import_error": (
+                            missing_module if source == INTERPRETER_SERVER_FALLBACK else None
+                        ),
+                        "verdict_state": (
+                            "VERIFIED_PASS" if passed and (passed_count or failed_count)
+                            else "VERIFIED_FAIL" if (passed_count or failed_count)
+                            else "INCONCLUSIVE"
+                        ),
+                        "effective_env": effective_env,
+                        "host_secret_var_names": inherited_secret_var_names(env_source),
+                    }
+                except subprocess.TimeoutExpired:
+                    duration = round(time.time() - start_time, 2)
+                    return {
+                        "chunk_id": chunk_id,
+                        "passed": False,
+                        "total_passed": 0,
+                        "total_failed": len(files),
+                        "execution_time_seconds": duration,
+                        "failure_details": [f"Timeout de {timeout_per_chunk}s excedido durante execução do chunk."],
+                        "file_count": len(files),
+                        "evidence": False,
+                        "interpreter_used": label,
+                        "interpreter_source": source,
+                        "environment_import_error": None,
+                        "verdict_state": "INCONCLUSIVE",
+                        "effective_env": effective_env,
+                        "host_secret_var_names": inherited_secret_var_names(env_source),
+                    }
+        except HermeticEnvError as hermetic_error:
             return {
                 "chunk_id": chunk_id,
                 "passed": False,
                 "total_passed": 0,
                 "total_failed": len(files),
-                "execution_time_seconds": duration,
-                "failure_details": [f"Timeout de {timeout_per_chunk}s excedido durante execução do chunk."],
+                "execution_time_seconds": 0.0,
+                "failure_details": [
+                    f"Ambiente hermetico indisponivel: {hermetic_error}. "
+                    "Sem HOME/XDG_* proprios a evidencia executada nao e confiavel."
+                ],
                 "file_count": len(files),
                 "evidence": False,
                 "interpreter_used": label,
                 "interpreter_source": source,
                 "environment_import_error": None,
                 "verdict_state": "INCONCLUSIVE",
+                "effective_env": None,
+                "host_secret_var_names": inherited_secret_var_names(env_source),
             }
 
     @classmethod

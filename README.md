@@ -66,6 +66,37 @@ production or remote repositories.
   generated artifacts out of every scan.
 - **Dual Tool Interface:** Each capability is exposed under a canonical name
   with a fully compatible legacy alias.
+- **Hermetic Suite Environment:** The audited suite runs with its own `HOME`,
+  `XDG_*` and `TMPDIR` per execution, so host mounts and host app paths cannot
+  make a clean suite fail.
+
+---
+
+## 🔒 Hermetic Execution Environment
+
+Every test execution creates a private `0700` sandbox under the run's temporary
+directory and points `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
+`XDG_STATE_HOME`, `XDG_RUNTIME_DIR` and `TMPDIR` to it. The audited suite never
+inherits the host's `HOME`, `XDG_*`, `DREAMS_*`, `OPENCODE_*`/`OPENBOT_*` or
+working-directory paths — a read-only host mount inside a sandbox cannot fail an
+otherwise clean suite. The run root is removed when the execution ends;
+`JEV_KEEP_HERMETIC=1` preserves it for investigation.
+
+`XDG_CACHE_HOME` is the only shared directory: it points to
+`<guard state>/hermetic-cache`, a persistent `0700` cache of compiled
+tree-sitter grammars (tool infrastructure, not user data). It is anchored at the
+guard's default state base, not at the per-run `JEV_STATE_DIR` override, so the
+cache stays warm across isolated executions. `JEV_HERMETIC_CACHE_DIR` can pin
+another absolute path.
+
+The `rg` binary is resolved by the repository's own `find_rg_binary()` before
+isolation and injected as `JEV_RG_BINARY` (its directory also joins `PATH` for
+older resolvers). `PATH`, `LANG`/`LC_*`, `CI`, `NO_COLOR`/`TERM` and the guard's
+own `JEV_*`/`CIRURGIC_*` configuration are preserved. If the sandbox cannot be
+created, the run is reported `INCONCLUSIVE` with the explicit reason — never
+approved. Suites that legitimately need other host tools under `$HOME` must
+expose them on `PATH`. The effective paths are returned as `effective_env` in
+the runner output for environment-vs-code triage.
 
 ---
 

@@ -19,7 +19,7 @@ import signal
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 # Redireciona todos os logs para stderr (stdout exclusivo do protocolo MCP stdio)
 logging.basicConfig(
@@ -683,6 +683,72 @@ def _dedup_typed(items: List[Any]) -> List[Any]:
     return unique
 
 
+#: Variável canônica do ambiente hermético -> chave fixa do relatório (TICKET-SGA-15).
+_ENV_REPORT_KEY_BY_VARIABLE: Dict[str, str] = {
+    "HOME": "home",
+    "XDG_CONFIG_HOME": "config",
+    "XDG_DATA_HOME": "data",
+    "XDG_STATE_HOME": "state",
+    "XDG_CACHE_HOME": "cache",
+    "XDG_RUNTIME_DIR": "runtime",
+    "TMPDIR": "tmp",
+}
+_ENV_REPORT_KEYS: Tuple[str, ...] = tuple(_ENV_REPORT_KEY_BY_VARIABLE.values())
+
+
+def _normalize_effective_env(raw: Any) -> Optional[Dict[str, str]]:
+    """Normaliza o ambiente efetivo para as 7 chaves fixas do contrato.
+
+    Aceita tanto os nomes de variável do produtor (``HOME``, ``XDG_*``,
+    ``TMPDIR``) quanto as chaves canônicas já em minúsculas; chaves fora do
+    contrato são descartadas. Devolve ``None`` quando não há nada utilizável.
+    """
+    if not isinstance(raw, Mapping):
+        return None
+    normalized: Dict[str, str] = {}
+    for key, value in raw.items():
+        raw_key = str(key)
+        canonical = _ENV_REPORT_KEY_BY_VARIABLE.get(raw_key.upper())
+        if canonical is None and raw_key.lower() in _ENV_REPORT_KEYS:
+            canonical = raw_key.lower()
+        if canonical is not None and value is not None:
+            normalized[canonical] = str(value)
+    if not normalized:
+        return None
+    return {key: normalized[key] for key in _ENV_REPORT_KEYS if key in normalized}
+
+
+def _iter_env_records(source: Any) -> List[Mapping[str, Any]]:
+    """Aceita um dict de execução ou a lista de chunks e devolve os dicts."""
+    if isinstance(source, Mapping):
+        return [source]
+    if isinstance(source, (list, tuple)):
+        return [item for item in source if isinstance(item, Mapping)]
+    return []
+
+
+def _env_report_fields(*sources: Any) -> Dict[str, Any]:
+    """Extrai ``effective_env`` e ``host_secret_var_names`` das camadas executadas.
+
+    O primeiro ``effective_env`` não vazio vence (ordem de precedência do
+    chamador); os nomes de segredo são a união ordenada de todas as fontes.
+    Nunca propaga valores de segredo, apenas nomes.
+    """
+    effective_env: Optional[Dict[str, str]] = None
+    secret_names: List[str] = []
+    for source in sources:
+        for record in _iter_env_records(source):
+            if effective_env is None:
+                effective_env = _normalize_effective_env(record.get("effective_env"))
+            names = record.get("host_secret_var_names")
+            if isinstance(names, (list, tuple)):
+                secret_names.extend(str(name) for name in names)
+    return {
+        "effective_env": effective_env,
+        "host_secret_var_names": sorted(set(secret_names)),
+    }
+
+
 def _run_layer1_native_bridge(target_path: Path, stack: str, audit_mode: str) -> Dict[str, Any]:
     """Camada 3 — bridge nativa de compiladores/linters (determinística e honesta).
 
@@ -1121,6 +1187,10 @@ async def _quality_guard_core(
             current_attempt,
         )
 
+    # TICKET-SGA-15: campos de ambiente presentes em toda resposta; só são
+    # preenchidos quando alguma camada executada fornece o relatório.
+    env_fields: Dict[str, Any] = {"effective_env": None, "host_secret_var_names": []}
+
     # ── 1. CIRCUIT BREAKER UNIVERSAL (limite de 5 tentativas -> laudo de inviabilidade) ──
     if current_attempt >= MAX_ATTEMPTS:
         already_emergency = bool(hist and hist.get("emergency"))
@@ -1182,6 +1252,7 @@ async def _quality_guard_core(
             total_lines_scanned=None,
             inconclusive_reasons=[emergency_reason],
             **emergency_coverage,
+            **env_fields,
             message=msg + " | " + _fail_fast_notice(emergency_coverage["layers_skipped"]),
         ).model_dump()
 
@@ -1203,6 +1274,7 @@ async def _quality_guard_core(
     if stack in _MULTISTACK_STACKS:
         # Execução Multi-Stack especializada (suite real da linguagem detectada)
         test_res = MultiStackRunner.run_tests(target_path, stack, tmp_dir)
+        env_fields = _env_report_fields(test_res)
         test_verdict = str(test_res.get("verdict_state") or VerdictState.INCONCLUSIVE.value)
         test_evidence = bool(test_res.get("evidence", False))
         test_success = bool(test_res.get("passed", False)) and test_verdict == VerdictState.VERIFIED_PASS.value
@@ -1265,6 +1337,7 @@ async def _quality_guard_core(
                     pedido_audit=pedido or None,
                     resultado_audit=resultado or None,
                     **coverage,
+                    **env_fields,
                     message=(
                         f"🚨 [{stack} Fail-Fast] Suíte de testes não aprovada: {test_res.get('summary', '')}. "
                         f"verdict_state={verdict_state}. " + _fail_fast_notice(coverage["layers_skipped"])
@@ -1432,6 +1505,7 @@ async def _quality_guard_core(
                 layer2_meta_rule_violations=layer2_viols,
                 **kotlin_fields,
                 **coverage,
+                **env_fields,
                 message=message,
             ).model_dump()
 
@@ -1524,6 +1598,7 @@ async def _quality_guard_core(
             toolchain_status=toolchain_status,
             **kotlin_fields,
             **coverage,
+            **env_fields,
             message=message,
         ).model_dump()
 
@@ -1586,6 +1661,7 @@ async def _quality_guard_core(
             **detection_fields,
             **kotlin_fields,
             **coverage,
+            **env_fields,
             message=(
                 f"🚨 [Stack {stack} INCONCLUSIVE] Nenhum runner determinístico mapeado. "
                 f"Capabilities detectadas: {', '.join(detected_stacks) or 'nenhuma'}. "
@@ -1620,6 +1696,7 @@ async def _quality_guard_core(
         max_total_timeout=None,
     )
     raw_chunks = pytest_out.get("chunks", [])
+    env_fields = _env_report_fields(raw_chunks, pytest_out)
     pytest_success = bool(pytest_out.get("pytest_success", False))
     chunks_evidence = all(
         bool(c.get("evidence", bool(c.get("total_passed") or c.get("total_failed"))))
@@ -1698,6 +1775,7 @@ async def _quality_guard_core(
                 resultado_audit=resultado or None,
                 **interpreter_fields,
                 **coverage,
+                **env_fields,
                 message=(
                     "🚨 [Pytest Fail-Fast: TESTES OBRIGATÓRIOS NÃO ENCONTRADOS]\n"
                     f"Nenhum teste coletado — workspace Python '{target_workspace}' sem "
@@ -1773,6 +1851,7 @@ async def _quality_guard_core(
             resultado_audit=resultado or None,
             **interpreter_fields,
             **coverage,
+            **env_fields,
             message=fail_message,
         ).model_dump()
 
@@ -1855,6 +1934,7 @@ async def _quality_guard_core(
             resultado_audit=resultado or None,
             **interpreter_fields,
             **coverage,
+            **env_fields,
             message=(
                 f"🚨 [Needle 3 AST Guardrail] {len(blocking_violations)} violação(ões) de "
                 "segurança/integridade bloqueante(s) detectada(s). "
@@ -2017,6 +2097,7 @@ async def _quality_guard_core(
             toolchain_status=toolchain_status,
             layer2_meta_rule_violations=layer2_meta_rule_violations,
             **coverage,
+            **env_fields,
             message=(
                 "🚨 [Quality Guard INCONCLUSIVE] Camada 3: ferramenta crítica falhou/timeout "
                 f"({', '.join(critical_failures)}). Nenhum veredito silencioso de '0 erros'. "
@@ -2050,6 +2131,7 @@ async def _quality_guard_core(
             toolchain_status=toolchain_status,
             layer2_meta_rule_violations=layer2_meta_rule_violations,
             **coverage,
+            **env_fields,
             message=(
                 f"🚨 [Quality Guard Determinístico] {len(layer1_blocking)} erro(s) de toolchain "
                 f"(Camada 3) e {len(layer2_blocking)} violação(ões) de meta-regra bloqueante(s) "
@@ -2081,6 +2163,7 @@ async def _quality_guard_core(
             toolchain_status=toolchain_status,
             layer2_meta_rule_violations=layer2_meta_rule_violations,
             **coverage,
+            **env_fields,
             message=(
                 "🚨 [Quality Guard INCONCLUSIVE] Camada(s) de AST não comprovaram cobertura "
                 f"completa: {'; '.join(inconclusive_reasons[:3])}. "
@@ -2121,6 +2204,7 @@ async def _quality_guard_core(
             toolchain_status=toolchain_status,
             layer2_meta_rule_violations=layer2_meta_rule_violations,
             **coverage,
+            **env_fields,
             message=(
                 f"🔎 [Quality Guard STATIC DIAGNOSTIC] Camada 0 não aprovada "
                 f"({python_static_failure.get('summary')}; verdict_state={inherited}). "
@@ -2172,6 +2256,7 @@ async def _quality_guard_core(
         toolchain_status=toolchain_status,
         layer2_meta_rule_violations=layer2_meta_rule_violations,
         **coverage,
+        **env_fields,
         message=approval_msg,
     ).model_dump()
 
