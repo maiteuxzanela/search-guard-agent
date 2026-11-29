@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -193,9 +194,9 @@ def _write_ruff_env_probe(workspace: Path, dump_path: Path) -> None:
     ruff = bin_dir / "ruff"
     ruff.write_text(
         "#!/bin/sh\n"
-        f"{sys.executable} -c "
+        f"{shlex.quote(sys.executable)} -c "
         "'import json,os,sys;open(sys.argv[1],\"w\").write(json.dumps(dict(os.environ)))' "
-        f"{str(dump_path)!r}\n"
+        f"{shlex.quote(str(dump_path))}\n"
         "echo '[]'\n",
         encoding="utf-8",
     )

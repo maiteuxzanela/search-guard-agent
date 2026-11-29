@@ -2375,12 +2375,22 @@ class MultiStackRunner:
             target_paths = [
                 cls._workspace_relative(workspace_path, f) for f in executable_files[:_MAX_LINT_FILES]
             ]
+            # TICKET-SGA-18: o JCommander do detekt aceita UM valor por --input.
+            # Vários argumentos posicionais fazem o parser interpretar o 2º
+            # caminho como comando desconhecido e abortar antes de analisar.
             cmd = [
-                detekt_bin, "--input", *target_paths, "--build-upon-default-config",
+                detekt_bin, "--input", ",".join(target_paths), "--build-upon-default-config",
                 "--report", f"xml:{report_path}",
             ]
             output = cls._execute_native_tool("detekt", cmd, workspace_path, env, deadline, runs)
             run = runs[-1] if runs and runs[-1].tool == "detekt" else None
+            # TICKET-SGA-18: timeout/skipped já foram classificados por
+            # _execute_native_tool (que inclusive matou o grupo de processos).
+            # Sobrepor com "error" aqui apagaria a causa real da degradação.
+            if run is not None and run.status in ("timeout", "skipped"):
+                status_map["detekt"] = f"{run.status}: {run.detail or 'sem execução'}"
+                logger.debug("detekt preservado como %s: %s", run.status, run.detail)
+                return False
             report_valid = False
             found: List[MultiStackViolation] = []
             if report_path.is_file():

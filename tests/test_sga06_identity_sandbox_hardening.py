@@ -214,7 +214,9 @@ def test_package_json_identity_is_canonical():
     """``package.json`` publica ``search-guard-agent`` com bin e URLs canônicos."""
     manifest = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
     assert manifest["name"] == "search-guard-agent"
-    assert manifest["version"] == "0.2.1"
+    # SGA-23/Túlio: o bump coordenado passou a 0.3.0; a fonte é o manifesto,
+    # não um literal que envelhece a cada release.
+    assert manifest["version"] == _manifest_version()
     assert manifest["repository"]["url"] == (
         f"git+{CANONICAL_REPO_URL}.git"
     )

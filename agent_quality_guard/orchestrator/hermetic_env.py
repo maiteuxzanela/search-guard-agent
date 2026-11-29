@@ -47,7 +47,7 @@ import shutil
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, Iterator, List, Mapping, Optional, Union
+from typing import Dict, Iterator, List, Mapping, Optional, Tuple, Union
 
 #: Chave de ambiente -> subdiretório privado criado na raiz da execução.
 #: ``XDG_CACHE_HOME`` fica de fora: é o único caminho persistente do contrato.
@@ -78,6 +78,25 @@ HOST_PATH_PREFIXES: tuple[str, ...] = ("XDG_", "DREAMS_", "OPENCODE_", "OPENBOT_
 
 #: Nomes exatos que apontam para o diretório de trabalho do hospedeiro.
 HOST_PATH_NAMES: frozenset[str] = frozenset({"HOME", "PWD", "OLDPWD"})
+
+#: TICKET-SGA-19: caches de toolchain são infraestrutura de ferramenta, não
+#: estado da suíte auditada. Ancorados no HOST quando existem, antes de
+#: HOME/XDG_* serem substituídos. Nunca recebem valor inventado quando o
+#: diretório não existe (evita criar lixo no ambiente do gate).
+HOST_TOOLCHAIN_ANCHORS: Dict[str, Tuple[str, ...]] = {
+    "CARGO_HOME": (".cargo",),
+    "RUSTUP_HOME": (".rustup",),
+    "GOPATH": ("go",),
+    "GOMODCACHE": ("go", "pkg", "mod"),
+    "PUB_CACHE": (".pub-cache",),
+    "GRADLE_USER_HOME": (".gradle",),
+}
+
+#: Poetry guarda os virtualenvs sob ``$XDG_CACHE_HOME/pypoetry/virtualenvs``;
+#: pipenv sob ``$HOME/.local/share/virtualenvs``. Ambos são calculados a partir
+#: do HOME/XDG_CACHE_HOME do HOST, antes do isolamento, quando o diretório
+#: existir. ``POETRY_VIRTUALENVS_PATH`` explícito tem precedência.
+POETRY_VENV_RELATIVE: Tuple[str, ...] = ("pypoetry", "virtualenvs")
 
 #: Heurística de NOME (nunca valor) para segredos herdados a reportar.
 _SECRET_NAME_PATTERN = re.compile(
@@ -177,6 +196,51 @@ def _inject_rg(env: Dict[str, str]) -> None:
         env["PATH"] = os.pathsep.join([rg_dir, *path_parts])
 
 
+def _anchored_host_toolchains(
+    source: Mapping[str, str], env: Dict[str, str]
+) -> None:
+    """Reintroduz caches de toolchain do HOST no ambiente isolado (SGA-19).
+
+    Só reintroduz caminhos que EXISTEM no host. Variables explícitas
+    (``CARGO_HOME``, ``GOPATH``, ``POETRY_VIRTUALENVS_PATH``...) têm precedência
+    sobre os defaults derivados de HOME/XDG_CACHE_HOME. Colar um caminho que
+    não existe daria ao runner uma toolchain vazia e falsamente "instalada".
+    """
+    home = str(source.get("HOME", "")).strip()
+    cache_home = str(source.get("XDG_CACHE_HOME", "")).strip()
+    if cache_home and not Path(cache_home).is_absolute():
+        cache_home = ""
+    if not cache_home and home:
+        candidate = Path(home) / ".cache"
+        cache_home = str(candidate) if candidate.is_dir() else ""
+
+    for variable, relative in HOST_TOOLCHAIN_ANCHORS.items():
+        explicit = str(source.get(variable, "")).strip()
+        candidate = (
+            Path(explicit)
+            if explicit and Path(explicit).is_absolute()
+            else (Path(home) / Path(*relative) if home else None)
+        )
+        if candidate is not None and candidate.is_dir():
+            env[variable] = str(candidate)
+
+    poetry = str(source.get("POETRY_VIRTUALENVS_PATH", "")).strip()
+    poetry_candidates = (
+        [Path(poetry)]
+        if poetry and Path(poetry).is_absolute()
+        else ([Path(cache_home) / Path(*POETRY_VENV_RELATIVE)] if cache_home else [])
+    )
+    for candidate in poetry_candidates:
+        if candidate.is_dir():
+            env["POETRY_VIRTUALENVS_PATH"] = str(candidate)
+            break
+
+    # Pipenv: ``WORKON_HOME`` (quando definido no host) já sobrevive ao filtro
+    # de variáveis de caminho e aponta para os virtualenvs reais. O default
+    # ``$HOME/.local/share/virtualenvs`` é intencionalmente isolado: criar uma
+    # âncora inventada faria o runner acreditar numa toolchain inexistente.
+
+
 def build_hermetic_env(
     tmp_dir: Union[str, Path],
     base_env: Optional[Mapping[str, str]] = None,
@@ -206,6 +270,7 @@ def build_hermetic_env(
     """
     source: Mapping[str, str] = base_env if base_env is not None else os.environ
     base = Path(tmp_dir)
+    root: Optional[Path] = None
     try:
         base.mkdir(parents=True, exist_ok=True)
         root = Path(tempfile.mkdtemp(prefix="hermetic-", dir=str(base)))
@@ -225,8 +290,16 @@ def build_hermetic_env(
         # âncora de cache, mesmo com TMPDIR hermético — o cache não pode
         # depender do temp da execução.
         env[CACHE_DIR_ENV] = str(cache_dir)
+        # TICKET-SGA-19: feito DEPOIS do filtro de host, usando apenas o source.
+        # HOME/XDG_* da suíte continuam 100% isolados; só caches de toolchain
+        # existentes no host são reintroduzidos.
+        _anchored_host_toolchains(source, env)
         _inject_rg(env)
     except OSError as exc:
+        # TICKET-SGA-21(C): a raiz pode ter sido criada antes da falha. Sem
+        # esta limpeza o hermetic-* vazava em /tmp a cada execução reprovada.
+        if root is not None:
+            shutil.rmtree(root, ignore_errors=True)
         raise HermeticEnvError(
             f"não foi possível criar o ambiente isolado em {base}: {exc}"
         ) from exc

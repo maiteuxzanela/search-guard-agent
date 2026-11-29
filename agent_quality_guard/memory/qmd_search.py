@@ -30,6 +30,7 @@ from .local_needle import (
     ensure_not_system_restricted,
     ensure_within_allowed_roots,
     exclude_patterns_to_rg_globs,
+    gitignore_layer_enabled,
     merge_exclude_patterns,
     path_is_excluded,
     resolve_allowed_roots,
@@ -243,24 +244,40 @@ def _within_depth(
     return False
 
 
+# TICKET-SGA-22: fração da cota reservada para o asyncio.wait_for e o
+# pós-processamento (merge/ranking), para a thread do Needle terminar antes do
+# cancelamento externo em vez de competir com ele.
+NEEDLE_BUDGET_HEADROOM_RATIO = 0.12
+NEEDLE_BUDGET_HEADROOM_MAX_S = 2.0
+
+
 def _remaining_needle_budget(
     effective_timeout: float, elapsed_s: float
 ) -> Optional[float]:
-    """Tempo restante real da cota global, para repassar à lane AST.
+    """Tempo restante da cota global com headroom, para repassar à lane AST.
 
     ``None`` significa "sem orçamento explícito": cota desativada
     (``effective_timeout <= 0``) ou já esgotada (``elapsed_s >= cota``). O
     chamador não envia o campo nesse caso, preservando o contrato anterior.
 
+    Uma reserva (12% da cota, limitada a 2s) fica fora do orçamento do walk:
+    sem ela o Needle consumia quase 100% do ``effective_timeout`` e o
+    ``asyncio.wait_for`` disparava antes do deadline interno, gerando
+    ``global_timeout`` em vez de ``walk_deadline``.
+
     Exemplo:
         >>> _remaining_needle_budget(15.0, 2.0)
-        13.0
+        11.2
         >>> _remaining_needle_budget(15.0, 15.0) is None
         True
     """
     if effective_timeout <= 0:
         return None
-    remaining = effective_timeout - elapsed_s
+    headroom = min(
+        effective_timeout * NEEDLE_BUDGET_HEADROOM_RATIO,
+        NEEDLE_BUDGET_HEADROOM_MAX_S,
+    )
+    remaining = effective_timeout - elapsed_s - headroom
     return remaining if remaining > 0 else None
 
 
@@ -577,6 +594,10 @@ class QmdHybridSearchEngine:
             return results_by_file, warnings, degraded_lanes
 
         extra_patterns = merge_exclude_patterns(exclude_patterns, self.workspace_root)
+        # TICKET-SGA-23 item 1: com CIRURGIC_USE_GITIGNORE=0 a rota AST não
+        # aplica a camada .gitignore; a léxica deve ter paridade estrita.
+        # Sem esta flag o rg continuaria honrando .gitignore por conta própria.
+        use_gitignore = gitignore_layer_enabled()
 
         cmd = [self.rg_binary or "grep", "-n", "-i"]
         if self.rg_binary:
@@ -585,6 +606,10 @@ class QmdHybridSearchEngine:
                 # -H: alvo explícito de arquivo único também prefixa o path,
                 # preservando o contrato path:line:text do parser.
                 "-H",
+            ])
+            if not use_gitignore:
+                cmd.append("--no-ignore-vcs")
+            cmd.extend([
                 "-e", pattern,
                 "--max-count", str(max_results_per_file),
             ])
@@ -603,7 +628,11 @@ class QmdHybridSearchEngine:
             cmd.append("--")
             cmd.extend(targets)
         else:
-            # Fallback para grep padrão se rg não estiver presente
+            # Fallback para grep padrão se rg não estiver presente. O grep não
+            # consulta .gitignore, e o pós-filtro abaixo usa somente
+            # `extra_patterns` (builtins/workspace/global/explícitos) — nunca
+            # padrões do git —, portanto já honra CIRURGIC_USE_GITIGNORE=0 sem
+            # over-exclusão em nenhum dos dois estados do toggle.
             cmd.extend(["-E", "-r", "-I"])
             for directory in GREP_EXCLUDED_DIRS:
                 cmd.extend(["--exclude-dir", directory])

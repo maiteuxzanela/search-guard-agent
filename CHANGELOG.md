@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
+Correções do Portão 2 (auditoria Diana) — TICKET-SGA-18/19/20/21 e SGA-23 itens 2/4/5.
+
+### Fixed
+- CLI do detekt: `--input` passa a receber um único valor com caminhos separados por vírgula; status `timeout`/`skipped` definido pela execução nativa não é mais sobrescrito para `error`.
+- Ambiente hermético: caches de toolchain existentes no host (`CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `GOMODCACHE`, `PUB_CACHE`, `GRADLE_USER_HOME`, virtualenvs do Poetry) são ancorados antes do isolamento; `HOME`/`XDG_*`/`TMPDIR` continuam isolados. Falha de criação remove a raiz `hermetic-*` em vez de vazá-la.
+- `detection_fields` propagado em todos os retornos multi-stack, inclusive Node/TS/Bun, React Native, Rust, Go e Dart.
+- `agent_quality_guard`: `tmp_dir.mkdir` degradado para `INCONCLUSIVE` em `OSError`; script de probe `ruff` usa `shlex.quote`.
+- Relatório: `effective_env` e `host_secret_var_names` da bridge nativa entram no payload final; contagem de fontes Kotlin tem fallback na detecção e aparece na mensagem combinada de bloqueios.
+
 ## [0.2.1] - 2026-10-27
 
 Patch release consolidando os refinamentos pós-auditoria Diana (Portão 2) e melhorias de portabilidade da matriz CI (TICKET-SGA-10).
@@ -179,7 +190,8 @@ MCP server, consolidating the former `cirurgic-search-mcp` and
 - Torch/Transformers dependencies and the obsolete `openjev_score_and_diagnose`
   tool from the ecosystem.
 
-[Unreleased]: https://github.com/maiteuxzanela/search-guard-agent/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/maiteuxzanela/search-guard-agent/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/maiteuxzanela/search-guard-agent/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/maiteuxzanela/search-guard-agent/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/maiteuxzanela/search-guard-agent/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/maiteuxzanela/search-guard-agent/compare/v0.1.0...v0.1.1

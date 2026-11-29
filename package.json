@@ -1,6 +1,6 @@
 {
   "name": "search-guard-agent",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Deterministic AST Quality Gate, surgical code search & multi-stack verification MCP server (100% ML-free)",
   "type": "module",
   "bin": {

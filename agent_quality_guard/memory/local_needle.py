@@ -483,7 +483,16 @@ def global_ignore_path() -> Path:
     """
     override = os.environ.get(GLOBAL_IGNORE_ENV, "").strip()
     if override:
-        return Path(override).expanduser()
+        # TICKET-SGA-23 item 3: o contrato documentado exige caminho absoluto.
+        # Aceitar relativo o resolveria contra o cwd vigente, tornando a
+        # descoberta dependente de onde o processo foi iniciado. Caminho
+        # relativo é ignorado (comportamento de "arquivo ausente", sem erro).
+        candidate = Path(override).expanduser()
+        if candidate.is_absolute():
+            return candidate
+        # Sentinela absoluta e inexistente: o carregador devolve lista vazia
+        # (camada ausente) sem depender do cwd nem levantar exceção.
+        return Path("/dev/null/search-guard-ignore-disabled")
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
     base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
     return base.joinpath(*GLOBAL_IGNORE_CONFIG_SUBDIR) / GLOBAL_IGNORE_FILENAME
@@ -521,6 +530,9 @@ def _read_ignore_file(ignore_file: Path, label: str) -> List[str]:
 def merge_exclude_patterns(
     explicit: Optional[Sequence[str]],
     workspace_root: Path,
+    *,
+    workspace_ignore: Optional[Sequence[str]] = None,
+    global_ignore: Optional[Sequence[str]] = None,
 ) -> List[str]:
     """Mescla exclusões explícitas, do workspace e do usuário.
 
@@ -531,7 +543,15 @@ def merge_exclude_patterns(
     (TICKET-SGA-16c) é aditiva e nunca remove builtins nem as demais camadas.
     """
     merged: List[str] = []
-    for source in (explicit, load_cirurgicignore(workspace_root), load_global_ignore()):
+    # TICKET-SGA-23 item 3: o chamador que já leu os arquivos para reportar as
+    # camadas pode reusar as listas, evitando uma segunda leitura do ignore
+    # global por descoberta. ``None`` mantém o carregamento padrão.
+    sources = (
+        explicit,
+        load_cirurgicignore(workspace_root) if workspace_ignore is None else workspace_ignore,
+        load_global_ignore() if global_ignore is None else global_ignore,
+    )
+    for source in sources:
         if not source:
             continue
         for item in source:
@@ -1650,10 +1670,16 @@ class LocalNeedleEngine:
             target_dirs = [self.workspace_root]
 
         ignored_dirs = UNIVERSAL_EXCLUDED_DIRS
-        extra_patterns = merge_exclude_patterns(exclude_patterns, self.workspace_root)
-        # Flags das camadas aditivas (TICKET-SGA-16a/16c).
+        # Flags das camadas aditivas (TICKET-SGA-16a/16c). Lidas uma única vez
+        # por descoberta e reaproveitadas no merge (SGA-23 item 3).
         workspace_patterns = load_cirurgicignore(self.workspace_root)
         global_patterns = load_global_ignore()
+        extra_patterns = merge_exclude_patterns(
+            exclude_patterns,
+            self.workspace_root,
+            workspace_ignore=workspace_patterns,
+            global_ignore=global_patterns,
+        )
         explicit_normalized: List[str] = []
         for item in exclude_patterns or ():
             normalized = normalize_ignore_pattern(str(item))
@@ -1871,7 +1897,19 @@ class LocalNeedleEngine:
         all_blocks: List[Dict[str, Any]] = []
         block_token_sets: List[Set[str]] = []
         extraction_failures = 0
+        files_extracted = 0
         for f in files:
+            # TICKET-SGA-22b: o walk pode terminar dentro do prazo e ainda assim
+            # a extração AST consume o tempo restante na thread worker. Checar
+            # o deadline a cada N arquivos (mesma amostragem barata do walk)
+            # interrompe a extração e preserva os blocos já obtidos.
+            if (
+                deadline is not None
+                and files_extracted % WALK_DEADLINE_CHECK_EVERY == 0
+                and _deadline_remaining(deadline) <= 0
+            ):
+                self._record_walk_deadline()
+                break
             # TICKET-SGA-03: I/O error em um arquivo candidato degrada a lane
             # AST (warning explícito), mas não derruba a busca dos demais.
             try:
@@ -1881,6 +1919,10 @@ class LocalNeedleEngine:
             except OSError as io_err:
                 extraction_failures += 1
                 logger.warning("Needle3: falha de I/O extraindo %s: %s", f, io_err)
+            files_extracted += 1
+        if self.walk_deadline_hit:
+            degraded_lanes.append(WALK_DEADLINE_LANE)
+            warnings.append(WALK_DEADLINE_WARNING)
         if extraction_failures:
             degraded_lanes.append("needle_ast")
             warnings.append(

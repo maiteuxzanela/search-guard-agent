@@ -78,7 +78,9 @@ def test_needle3query_rejects_non_positive_timeout_s(invalid: float):
 
 def test_remaining_budget_omits_exhausted_or_disabled_quota():
     """O wrapper só envia orçamento positivo; cota desativada/esgotada => None."""
-    assert _remaining_needle_budget(15.0, 2.0) == pytest.approx(13.0)
+    # SGA-22 (Maya): 12% de headroom com teto de 2s — 15 - 1.8 - 2 = 11.2.
+    # O valor antigo 13.0 ignorava a reserva e causava global_timeout.
+    assert _remaining_needle_budget(15.0, 2.0) == pytest.approx(11.2)
     assert _remaining_needle_budget(15.0, 15.0) is None
     assert _remaining_needle_budget(15.0, 20.0) is None
     assert _remaining_needle_budget(0.0, 0.0) is None

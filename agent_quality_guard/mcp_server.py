@@ -790,6 +790,10 @@ def _run_layer1_native_bridge(target_path: Path, stack: str, audit_mode: str) ->
         "kotlin_sources_count": int(res.get("kotlin_sources_count", 0) or 0),
         "kotlin_analyzed": bool(res.get("kotlin_analyzed", False)),
         "kotlin_runner_status": dict(res.get("kotlin_runner_status") or {}),
+        # TICKET-SGA-23 item 2: o bridge roda em ambiente hermético próprio;
+        # sem isto o payload final não mostrava os XDG_* efetivos da Camada 3.
+        "effective_env": res.get("effective_env"),
+        "host_secret_var_names": res.get("host_secret_var_names") or [],
     }
 
 
@@ -1032,6 +1036,10 @@ def _non_js_static_verdict(
     Devolve ``(passed, verdict_state, status_label, message_kind)``. Quando a
     Camada 0 (modo diagnóstico) não passou, o veredito herdado de
     ``_inherited_non_approval_verdict`` é preservado e nunca vira aprovação.
+    TICKET-SGA-23 item 4: ``inconclusive_reasons`` já inclui a causa de
+    cobertura Kotlin (quando há fontes .kt sem analisador), então o mesmo
+    critério fail-safe vale para stacks não-JS — não há caminho de aprovação
+    que ignore essa causa.
 
     Exemplo:
         >>> _non_js_static_verdict(None, [], 0, ["bridge indisponível"])
@@ -1269,7 +1277,44 @@ async def _quality_guard_core(
         "detection_scanned_dirs": list(detection.get("scanned_dirs") or []),
     }
     tmp_dir = Path(tempfile.gettempdir()) / "needle_tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
+    # TICKET-SGA-21(B): falha de filesystem no diretório de trabalho do guard
+    # não pode escapar como exceção cruada antes do boundary HermeticEnvError.
+    # Degrada para INCONCLUSIVE com cobertura explícita e nenhuma evidência.
+    try:
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as mkdir_error:
+        tmp_reason = f"diretório temporário do guard indisponível: {mkdir_error}"
+        logger.warning("Camada 0: %s", tmp_reason)
+        tmp_coverage = _layer_coverage(
+            [],
+            statuses={layer: "not_executed" for layer in _ALL_LAYERS},
+            skip_reasons={layer: tmp_reason for layer in _ALL_LAYERS},
+        )
+        _history_set(target_workspace, {"passed": False, "attempts": current_attempt})
+        return AgentQualityGuardResponse(
+            passed=False,
+            status="REJECTED",
+            attempt_number=current_attempt,
+            pytest_success=False,
+            pytest_chunks=[],
+            blocking_ast_violations=[],
+            structural_ast_warnings=[],
+            confirmed_defects=[],
+            dismissed_warnings=[],
+            total_files_scanned=None,
+            total_lines_scanned=None,
+            verdict_state=VerdictState.INCONCLUSIVE.value,
+            evidence_executed=False,
+            inconclusive_reasons=[tmp_reason],
+            pedido_audit=pedido or None,
+            resultado_audit=resultado or None,
+            **detection_fields,
+            **tmp_coverage,
+            **env_fields,
+            message=f"🚨 [Quality Guard] INCONCLUSIVE: {tmp_reason}. " + _fail_fast_notice(
+                tmp_coverage["layers_skipped"]
+            ),
+        ).model_dump()
 
     if stack in _MULTISTACK_STACKS:
         # Execução Multi-Stack especializada (suite real da linguagem detectada)
@@ -1336,6 +1381,7 @@ async def _quality_guard_core(
                     ),
                     pedido_audit=pedido or None,
                     resultado_audit=resultado or None,
+                    **detection_fields,
                     **coverage,
                     **env_fields,
                     message=(
@@ -1503,6 +1549,7 @@ async def _quality_guard_core(
                 layer1_toolchain_diagnostics=layer1_diags,
                 toolchain_status=toolchain_status,
                 layer2_meta_rule_violations=layer2_viols,
+                **detection_fields,
                 **kotlin_fields,
                 **coverage,
                 **env_fields,
@@ -1511,13 +1558,23 @@ async def _quality_guard_core(
 
         # Stacks não-JS (Rust/Go/Dart): testes reais passaram; Camada 3 nativa é aplicável.
         layer1 = _run_layer1_native_bridge(target_path, stack, audit_mode)
+        # TICKET-SGA-23 item 2: env efetivo da bridge (já hermético) entra no
+        # payload final sem Sobrescrever o da Camada 0 quando ele existir.
+        env_fields = _env_report_fields(layer1, env_fields)
         layer1_blocking = _coerce_violations(layer1["blocking"], LinterDiagnostic)
         layer1_warnings = _coerce_violations(layer1["warnings"], LinterDiagnostic)
         toolchain_status = _coerce_violations(layer1["tools"], ToolchainToolStatus)
         critical_failures = layer1.get("critical_failures") or []
         inconclusive = list(layer1.get("inconclusive_reasons") or [])
-        # TICKET-SGA-14: cobertura Kotlin obrigatória no ramo não-JS.
-        kotlin_fields, kotlin_reason = _kotlin_coverage_fields(layer1, None)
+        # TICKET-SGA-14 + SGA-23 item 4: cobertura Kotlin obrigatória no ramo
+        # não-JS. A bridge reporta 0 quando o detekt não rodou; a detecção de
+        # manifesto ainda assim pode provar fontes .kt, então usamos o fallback
+        # para não perder a contagem real.
+        kotlin_bridge = dict(layer1)
+        kotlin_bridge.setdefault(
+            "kotlin_sources_count", int(detection.get("kotlin_sources_count", 0) or 0)
+        )
+        kotlin_fields, kotlin_reason = _kotlin_coverage_fields(kotlin_bridge, None)
         if kotlin_reason:
             inconclusive.append(kotlin_reason)
         non_js_skips = {
@@ -1596,6 +1653,7 @@ async def _quality_guard_core(
             resultado_audit=resultado or None,
             layer1_toolchain_diagnostics=layer1_blocking + layer1_warnings,
             toolchain_status=toolchain_status,
+            **detection_fields,
             **kotlin_fields,
             **coverage,
             **env_fields,
@@ -1974,6 +2032,9 @@ async def _quality_guard_core(
 
     # ── Etapa 3: Camada 3 — bridge nativa de compiladores/linters (determinística) ──
     layer1 = _run_layer1_native_bridge(target_path, stack, audit_mode)
+    # TICKET-SGA-23 item 2: precedência para o relatório — Camada 0 (pytest)
+    # primeiro, bridge como complemento quando a camada 0 não trouxe caminhos.
+    env_fields = _env_report_fields(env_fields, layer1)
     layer1_blocking = _coerce_violations(layer1["blocking"], LinterDiagnostic)
     layer1_warnings = _coerce_violations(layer1["warnings"], LinterDiagnostic)
     toolchain_status = _coerce_violations(layer1["tools"], ToolchainToolStatus)
@@ -2135,7 +2196,9 @@ async def _quality_guard_core(
             message=(
                 f"🚨 [Quality Guard Determinístico] {len(layer1_blocking)} erro(s) de toolchain "
                 f"(Camada 3) e {len(layer2_blocking)} violação(ões) de meta-regra bloqueante(s) "
-                f"(Camada 4). Alertas estruturais registrados: {len(structural_warnings)}."
+                f"(Camada 4). Alertas estruturais registrados: {len(structural_warnings)}. "
+                f"Fontes Kotlin contabilizadas na Camada 1: "
+                f"{int(kotlin_fields.get('kotlin_sources_count', 0) or 0)}."
             )
         ).model_dump()
 
