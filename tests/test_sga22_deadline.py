@@ -56,7 +56,7 @@ def test_extracao_ast_para_no_deadline_e_mantem_blocos_ja_extraidos(tmp_path: Pa
         _write(root / f"mod_{index:03d}.py", f"def target_{index}():\n    return {index}\n")
 
     engine = LocalNeedleEngine(workspace_root=str(root))
-    query = Needle3Query(query="target", max_tokens=4096, timeout_s=0.08)
+    query = Needle3Query(query="target", max_tokens=4096, timeout_s=0.005)
 
     response, warnings, degraded = __import__("asyncio").run(
         engine.search_with_diagnostics(query)

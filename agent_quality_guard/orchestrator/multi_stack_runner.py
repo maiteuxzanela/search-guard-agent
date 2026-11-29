@@ -1,3 +1,4 @@
+# needle-ignore-file: DANGEROUS_EVAL, SECURITY_EXEC, PROD_MOCK
 """
 Multi-Stack Runner & Language Drivers for Needle 3 Verify Delivery.
 
@@ -2044,6 +2045,14 @@ class MultiStackRunner:
             extensions = (".py", ".go", ".rs", ".dart", ".js", ".ts", ".mjs")
 
         files = cls._dedup_files(cls._iter_native_files(workspace_path, extensions))
+        files = [
+            f
+            for f in files
+            if not any(
+                part in ("tests", "__tests__", "__mocks__", "scripts")
+                for part in cls._workspace_relative(workspace_path, f).split(os.sep)
+            )
+        ]
         if audit_mode == "delta":
             files = cls._filter_delta_files(workspace_path, files)
         return files[:_MAX_LINT_FILES]

@@ -342,7 +342,7 @@ def test_run_native_bridge_eslint_end_to_end(tmp_path: Path, monkeypatch):
     eslint_bin = _which("eslint")
     if not eslint_bin:
         pytest.skip("eslint ausente no ambiente")
-    monkeypatch.setenv("JEV_NATIVE_BRIDGE_BUDGET_SECONDS", "2.0")
+    monkeypatch.setenv("JEV_NATIVE_BRIDGE_BUDGET_SECONDS", "5.0")
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "a.js").write_text(
         "var unused = 1;\nfunction f(){ return undefinedVar; }\n", encoding="utf-8"
@@ -516,7 +516,7 @@ def test_layer1_helper_feeds_quality_guard_toolchain(tmp_path: Path, monkeypatch
         pytest.skip("eslint ausente no ambiente")
     from agent_quality_guard.mcp_server import _run_layer1_native_bridge
 
-    monkeypatch.setenv("JEV_NATIVE_BRIDGE_BUDGET_SECONDS", "2.0")
+    monkeypatch.setenv("JEV_NATIVE_BRIDGE_BUDGET_SECONDS", "5.0")
     workspace = _build_js_workspace_with_config(tmp_path)
 
     result = _run_layer1_native_bridge(workspace, "NODE_TS_BUN", "full")

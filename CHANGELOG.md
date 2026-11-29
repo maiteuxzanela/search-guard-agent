@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Correções do Portão 2 (auditoria Diana) — TICKET-SGA-18/19/20/21 e SGA-23 itens 2/4/5.
 
 ### Fixed
+- Filtro não-produtivo na Camada 3: `_collect_native_source_files` passa a ignorar diretórios de testes (`tests/`, `__tests__/`, `__mocks__/`) e scripts utilitários (`scripts/`), garantindo que apenas arquivos de produção do pacote sejam auditados pela toolchain nativa.
+- CI fast-runner: `timeout_s` em `test_sga22_deadline.py` ajustado para 0.005s para acionar deterministicamente `walk_deadline_hit` em tmpfs ultrarrápidos de CI.
+- Supressão léxica em `multi_stack_runner.py`: diretiva `# needle-ignore-file: DANGEROUS_EVAL, SECURITY_EXEC, PROD_MOCK` adicionada no topo do arquivo para evitar que as definições de regex de regras de segurança sejam auto-flagadas pela varredura léxica da Camada 4.
 - CLI do detekt: `--input` passa a receber um único valor com caminhos separados por vírgula; status `timeout`/`skipped` definido pela execução nativa não é mais sobrescrito para `error`.
 - Ambiente hermético: caches de toolchain existentes no host (`CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `GOMODCACHE`, `PUB_CACHE`, `GRADLE_USER_HOME`, virtualenvs do Poetry) são ancorados antes do isolamento; `HOME`/`XDG_*`/`TMPDIR` continuam isolados. Falha de criação remove a raiz `hermetic-*` em vez de vazá-la.
 - `detection_fields` propagado em todos os retornos multi-stack, inclusive Node/TS/Bun, React Native, Rust, Go e Dart.

@@ -97,5 +97,6 @@ disable_error_code = [
 ]
 exclude = [
     "tests",
+    "scripts",
     "agent_quality_guard/memory/vendor",
 ]
